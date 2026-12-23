@@ -21,6 +21,8 @@ public:
     void* ptr;
     int fd;
     size_t size;
+    bool lazyMap = false;
+    bool mapped = false;
 #ifdef MNN_HEXAGON_ASAN
     size_t requestedSize = 0;
     size_t guardSize = 0;
@@ -34,8 +36,10 @@ struct HexagonInfo {
     int HP = 0;
     int vtcmSize = 0;
     int maxThreads = 0;
-    float flops[6];// 32, 64, 128, 256, 512, 1024
+    float flops[6] = {0.0f}; // 32, 64, 128, 256, 512, 1024
     int hvxArch = 0;
+    int reserved[6] = {0};     // getInfo words 13..18
+    uint32_t capabilities = 0; // DSPCapability bits, getInfo word 19 (0 for skels that predate it)
 };
 class HexagonRuntime : public Runtime {
 public:
@@ -45,6 +49,10 @@ public:
     virtual Backend* onCreate(const BackendConfig* config = nullptr, Backend* origin = nullptr) const override;
     virtual void onGabageCollect(int level) override;
     virtual bool onCheckInfo(Backend::Info& info) const override;
+    // onGetRuntimeStatus is deliberately not overridden: nothing is negotiated through it. Like Metal and
+    // OpenCL, Hexagon is kept whole by backend type in the geometry (MNN_HEXAGON_ENABLED reaches
+    // MNNTransform) and the creators reject what they cannot take. Skel capabilities are read straight
+    // from info().capabilities -- see DSP_CAP_GEMV_I8_FUSED / LINEAR_ATTN / GATED_RMS_NORM / Q4_ROW_WINDOW.
     virtual CompilerType onGetCompilerType() const override { return Compiler_Loop; }
     virtual float onGetMemoryInMB() override;
     virtual void onConcurrencyBegin() const override;
@@ -66,13 +74,15 @@ public:
 #endif
     MemChunk allocCommandSlot(int size) const;
     void freeCommandSlot(const MemChunk& chunk) const;
-    void pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const;
+    bool pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const;
     void flushCommand() const;
     void markHostInput(int fd, int offset, int size) const;
     void markHostOutput(int fd, int offset, int size) const;
     void markHexagonOutput(int fd, int offset, int size) const;
     bool hasPendingHexagonWrite(int fd, int offset, int size) const;
     bool hasPendingCommand() const;
+    // Whether a queued (not yet flushed) command reads or writes any byte of [offset, offset + size) in fd.
+    bool pendingCommandTouches(int fd, int offset, int size) const;
     int commandSerial() const;
 #ifdef MNN_HEXAGON_ASAN
     bool asanCheckAllBuffers(const char* tag) const;
@@ -94,6 +104,7 @@ private:
     std::shared_ptr<BufferAllocator> mStaticAlloc;
     std::shared_ptr<BufferAllocator> mCommandAlloc;
     std::shared_ptr<BufferAllocator> mWeightAlloc;
+    std::shared_ptr<BufferAllocator> mLazyWeightAlloc;
     mutable SingleBufferWithAllocator mDynamicBuffer;
     HexagonInfo mInfo;
     bool mAvailable = false;
@@ -105,6 +116,8 @@ private:
     mutable std::vector<SyncTensorRecord> mPendingHostInputs;
     mutable std::vector<SyncTensorRecord> mPendingHostOutputs;
     mutable std::vector<SyncTensorRecord> mPendingHexagonOutputs;
+    mutable std::vector<HexagonBuffer*> mCommandWeightBuffers;
+    mutable size_t mCommandWeightBytes = 0;
 #ifdef MNN_GPU_TIME_PROFILE
     mutable MemChunk mProfileChunk;
     mutable int mProfileFlushCount = 0;

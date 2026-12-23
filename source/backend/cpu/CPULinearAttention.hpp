@@ -24,11 +24,6 @@ namespace MNN {
 struct StateCache {
     std::shared_ptr<Tensor> mConvState;      // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
-    // Post-prefix snapshot. LA state is not token-indexed, so eraseHistory
-    // can't truncate per-token; the next prefill restores from here instead.
-    std::shared_ptr<Tensor> mConvStateSnapshot;
-    std::shared_ptr<Tensor> mRecurrentStateSnapshot;
-    bool mSnapshotValid = false;
     // Prefix-cache file index captured once per session (previous == remove);
     // chunks 2..N reuse it instead of re-advancing mMeta->layer_index, which
     // would drift past Full Attention layers and cause SIGBUS in hybrid models.
@@ -69,6 +64,15 @@ private:
     std::shared_ptr<Tensor> mGateUnpacked;       // C4 prefill gate in token-major layout
     std::shared_ptr<Tensor> mBetaUnpacked;       // C4 prefill beta in token-major layout
     std::shared_ptr<Tensor> mOutputUnpacked;     // C4 prefill output in token-major layout
+
+    // Export-time gate/beta fold: when true, inputs[1]/[2] carry raw a/b
+    // projections and gate/beta are computed inline using mGateCoef/mGateBias.
+    bool mGateFold = false;
+    std::vector<float> mGateCoef;
+    std::vector<float> mGateBias;
+    std::shared_ptr<Tensor> mGateFoldBuf;        // Folded gate: [B*L*H]
+    std::shared_ptr<Tensor> mBetaFoldBuf;        // Folded beta: [B*L*H]
+    void applyGateFold(const std::vector<Tensor*>& inputs);
 };
 
 } // namespace MNN

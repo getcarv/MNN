@@ -25,6 +25,8 @@
 #include <MNN/expr/NeuralNetWorkOp.hpp>
 #include <MNN/expr/ExecutorScope.hpp>
 
+#include "attention_mask.hpp"
+
 namespace MNN {
 struct KVMeta;
 namespace Transformer {
@@ -80,10 +82,24 @@ struct MNN_PUBLIC PromptAudioPart {
     MNN::Express::VARP waveform;
 };
 
+struct MNN_PUBLIC PromptVideoPart {
+    // file_path is decoded and sampled by Omni using the model video_fps/video_max_frames config.
+    std::string file_path;
+    // In-memory frames are expected to be already sampled in chronological order; timestamps, when provided,
+    // are seconds for those sampled frames.
+    std::vector<MNN::Express::VARP> frames;
+    std::vector<float> timestamps;
+    int width = 0;
+    int height = 0;
+    float fps = 2.0f;
+    int max_frames = 768;
+};
+
 struct MNN_PUBLIC MultimodalPrompt {
     std::string prompt_template;
     std::map<std::string, PromptImagePart> images;
     std::map<std::string, PromptAudioPart> audios;
+    std::map<std::string, PromptVideoPart> videos;
 };
 
 enum TuneType {
@@ -206,6 +222,9 @@ public:
     }
     virtual void setWavformCallback(std::function<bool(const float*, size_t, bool)> callback) {}
     virtual void generateWavform() {}
+    virtual bool generateTTS(const std::string& text, const std::string& language = "english", int max_new_tokens = -1,
+                             const std::string& ref_audio = "");
+
 protected:
     void setChatTemplate();
     void initRuntime();
@@ -217,6 +236,7 @@ protected:
     std::shared_ptr<DiskEmbedding> mDiskEmbedding;
     std::shared_ptr<DiskEmbedding> mPleEmbedding;
     Express::VARP mPleInput; // PLE embeddings for current input
+    Express::VARP mDeepstackInput; // deepstack placeholder for visual models
     Express::VARP mTextEmbedsForPle; // Pure text embeddings for PLE projection
     std::shared_ptr<Sampler> mSampler;
     std::shared_ptr<Express::Executor::RuntimeManager> mRuntimeManager, mProcessorRuntimeManager;
@@ -230,7 +250,8 @@ protected:
     std::map<std::pair<int, bool>, std::shared_ptr<Express::Module>> mModulePool;
     const Express::Module* mBaseModule = nullptr;
     Express::VARP inputsEmbeds, attentionMask, positionIds;
-    std::vector<Express::VARP> mAttentionMaskVarVec, mPositionIdsVarVec;
+    std::vector<Express::VARP> mPositionIdsVarVec;
+    MaskCache mMaskCache;  // reusable masks for the decode shapes
     Express::VARP logitsAllIdx, logitsLastIdx;
     int mSeqLenIndex = 0;
     std::shared_ptr<MNN::Express::Executor> mExecutor;
@@ -243,6 +264,10 @@ protected:
     friend class Omni;
     std::vector<Express::VARP> forwardVec(const std::vector<int>& input_ids);
     std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds);
+    // Readies a text-only re-prefill of input_ids; false when they cannot be embedded from token ids alone.
+    virtual bool prepareHistoryReplay(const std::vector<int>& input_ids) {
+        return true;
+    }
 private:
     std::shared_ptr<Generation> mGenerationStrategy;
     void setSpeculativeConfig();
@@ -261,7 +286,11 @@ private:
     int mCallIndex;
     int mPrefixLength;
     bool mIsPrefixFileExist = false;
+    int mPrefixCacheNums = 0;
     void completePrefixWrite();
+    // -1 until the model graph is scanned on the first partial erase.
+    int mHasLinearAttention = -1;
+    bool replayKeptHistory(size_t begin, size_t end);
     // Prompt cache state
     std::string mCachedPromptText;
     void updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before);
@@ -276,7 +305,7 @@ public:
     static float cos_sim(Express::VARP var0, Express::VARP var1);
     virtual bool load() override;
 
-    Express::VARP ids_embedding(const std::vector<int>& ids);
+    virtual Express::VARP ids_embedding(const std::vector<int>& ids);
     Express::VARP txt_embedding(const std::string& txt);
     std::vector<Express::VARP> forwardRaw(Express::VARP hiddenState, Express::VARP mask, Express::VARP inputPos, Express::VARPS extraArgs = {}) override;
     int dim() const;

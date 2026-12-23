@@ -1,14 +1,22 @@
 #include "HexagonRuntime.hpp"
 #include "HexagonAttention.hpp"
+#include "HexagonAttentionUtils.hpp"
+#include <climits>
+#include <cmath>
 #include "backend/hexagon/backend/HexagonBackend.hpp"
 #include "MNN_generated.h"
 #include "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "backend/hexagon/htp-ops-lib/include/htp_command.h"
+#include "backend/hexagon/htp-ops-lib/include/htp_attn_params.h"
 #include <algorithm>
 #include <string.h>
 #define HEXAGON_KV_PAGE_SIZE 256
-#define HEXAGON_ATTN_FIXED_WORKSPACE_KV 2048
+// Largest KV extent the grouped-causal prefill path covers; must equal ATTN_FIXED_WORKSPACE_KV in
+// htp-ops-lib/src/dsp/attention_private.hpp. Beyond it the DSP walks the cache page by page, which
+// only touches one page at a time, so the workspace stays at the old 2048 columns there.
+#define HEXAGON_ATTN_FIXED_WORKSPACE_KV 4096
+#define HEXAGON_ATTN_ONLINE_WORKSPACE_KV 2048
 #define HEXAGON_ATTN_PREFILL_SEGMENT_Q 64
 namespace MNN {
 
@@ -20,10 +28,17 @@ static int groupedCausalWorkspaceRows(int qoLen, int nHeads, int nKvHeads, int h
         return 0;
     }
     const int gqaFactor = nHeads / nKvHeads;
-    if (gqaFactor <= 1 || gqaFactor > 4) {
+    // Must stay in sync with the DSP's grouped-path gate (attention_sync_setup.cc): when the DSP groups,
+    // each worker's workspace holds rows = gqaFactor * qRows, so the host has to reserve that many rows or
+    // the worker slots overlap. The old <= 4 bound left gqa 5..8 models with a 64-row reservation while
+    // the DSP grouped into up to gqa*32 rows: at pp512 that still fit inside the fixed 2048-column layout
+    // by luck, and any longer prompt overran the workspace.
+    if (gqaFactor <= 1 || gqaFactor > 8) {
         return 0;
     }
-    const int qRows = std::min(qoLen, 64);
+    // Only the upper bound matters here: the DSP picks a group size <= this one for the actual shape
+    // (htp_attn_causal_group_q_rows), so sizing for the maximum is always sufficient.
+    const int qRows = std::min(qoLen, HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX);
     return gqaFactor * qRows;
 }
 
@@ -41,6 +56,9 @@ struct FlashAttnParam {
     int page_size;
     int page_table_capacity;
     int value_c4;
+    // Columns actually reserved below. The DSP bounds its non-online paths by this because the command
+    // is reused after the build while the KV extent keeps growing; see sync_attention_fixed_kv().
+    int workspace_kv;
 };
 
 struct FlashAttentionBlockParam {
@@ -50,6 +68,16 @@ struct FlashAttentionBlockParam {
     int chunk;
     int head_dim;
     float scale;
+};
+
+struct VisionAttentionParam {
+    int batch;
+    int tokens;
+    int heads;
+    int headDim;
+    float scale;
+    int maskStride;
+    int workspaceBytes;
 };
 
 static int flashAttentionBlockAlignUp(int value, int alignment) {
@@ -86,17 +114,47 @@ static size_t flashAttentionBlockWorkspaceBytes(int batch, int heads, int chunk,
     return offset;
 }
 
-HexagonAttention::HexagonAttention(Backend *backend, const Op *op) : HexagonExecution(backend) {
-    auto param = op->main_as_AttentionParam();
-    if (param) {
-        mAttnScale = param->attnScale();
+static size_t visionFlashAttentionWorkspaceBytes(int tokens, int heads, int headDim, int maskStride, int maxThreads) {
+    constexpr int kHmxKvBlock = 256;
+    constexpr int kHmxKvBlockTiles = kHmxKvBlock / 32;
+    const int seqBlocks = (tokens + kHmxKvBlock - 1) / kHmxKvBlock;
+    const int dimTiles = flashAttentionBlockAlignUp(headDim, 32) / 32;
+    const int queryBlock = std::min(tokens, 64);
+    const int tokensPadded = flashAttentionBlockAlignUp(tokens, 32);
+    const int workerSlots = visionAttentionWorkerSlots(maxThreads);
+    const size_t packedKBytes =
+        (size_t)seqBlocks * heads * kHmxKvBlockTiles * dimTiles * 1024 * sizeof(int16_t);
+    const size_t packedVBytes = packedKBytes;
+    size_t workerBytes = flashAttentionBlockAlignUpSize((size_t)queryBlock * tokensPadded * sizeof(float), 128);
+    workerBytes = flashAttentionBlockAlignUpSize(
+        workerBytes + (size_t)queryBlock * tokensPadded * sizeof(int16_t), 128);
+
+    size_t offset = packedKBytes;
+    offset = flashAttentionBlockAlignUpSize(offset, 128);
+    offset = flashAttentionBlockAlignUpSize(offset + packedVBytes, 128);
+    offset = flashAttentionBlockAlignUpSize(
+        offset + (size_t)queryBlock * heads * headDim * sizeof(int16_t), 128);
+    offset = flashAttentionBlockAlignUpSize(offset + (size_t)workerSlots * workerBytes, 128);
+    if (maskStride > 0) {
+        offset = flashAttentionBlockAlignUpSize(offset + (size_t)queryBlock * maskStride * sizeof(float), 128);
     }
+    return offset + 127;
+}
+
+HexagonAttention::HexagonAttention(Backend *backend, const Op *op) : HexagonExecution(backend) {
     MNN::KVCacheManager::KVCacheConfig kvconfig;
     mKVCacheManager.reset(new HexagonKVCacheManager(backend, kvconfig));
     mMeta = (KVMeta*)(backend->getMetaPtr());
 }
 
 HexagonAttention::~HexagonAttention() {
+}
+
+float HexagonAttention::attentionScale(int headDim) const {
+    if (nullptr != mMeta && mMeta->attn_scale > 0.0f) {
+        return mMeta->attn_scale;
+    }
+    return 1.0f / std::sqrt(static_cast<float>(headDim));
 }
 
 bool HexagonAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
@@ -160,7 +218,93 @@ void HexagonAttention::updatePageTable() {
 
 ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                        std::vector<HexagonCommand>& dst) {
+    mVisionState = false;
     const bool streamingState = inputs.size() == 7 && outputs.size() == 3;
+    const bool visionState = inputs.size() == 4 && outputs.size() == 1 && inputs[0] != nullptr &&
+                             inputs[1] != nullptr && inputs[2] != nullptr && inputs[0]->dimensions() == 4 &&
+                             inputs[1]->dimensions() == 4 && inputs[2]->dimensions() == 4 &&
+                             TensorUtils::getDescribe(inputs[2])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4;
+    if (visionState) {
+        mVisionState = true;
+        auto Q = inputs[0];
+        auto K = inputs[1];
+        auto V = inputs[2];
+        auto mask = inputs[3];
+        auto output = outputs[0];
+        if (TensorUtils::getDescribe(Q)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+            TensorUtils::getDescribe(K)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+            TensorUtils::getDescribe(V)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+            TensorUtils::getDescribe(output)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+            Q->length(0) != K->length(0) || Q->length(0) != V->length(0) || Q->length(1) != K->length(1) ||
+            Q->length(1) != V->length(1) || Q->length(2) != K->length(2) || Q->length(2) != V->length(2) ||
+            Q->length(3) != K->length(3) || Q->length(3) != V->length(3) || HexagonBackend::getBytes(Q) != 2 ||
+            HexagonBackend::getBytes(K) != 2 || HexagonBackend::getBytes(V) != 2 ||
+            HexagonBackend::getBytes(output) != 2 ||
+            (mask != nullptr && mask->dimensions() >= 2 && HexagonBackend::getBytes(mask) != 2)) {
+            return NOT_SUPPORT;
+        }
+        const int tokens = Q->length(1);
+        int maskStride = 0;
+        Tensor* validMask = nullptr;
+        if (mask != nullptr && mask->dimensions() >= 2) {
+            const int maskRank = mask->dimensions();
+            int maskDimensions[3] = {0, 0, 0};
+            for (int i = 0; i < maskRank && i < 3; ++i) {
+                maskDimensions[i] = mask->length(i);
+            }
+            if (!validateVisionAttentionMaskShape(Q->length(0), tokens, maskRank, maskDimensions)) {
+                return NOT_SUPPORT;
+            }
+            maskStride = tokens;
+            validMask = mask;
+        }
+        const int headDim = Q->length(3);
+        const float scale = attentionScale(headDim);
+        VisionAttentionParam params = {Q->length(0), tokens, Q->length(2), headDim, scale, maskStride, 0};
+        const int dspOp = headDim % 64 == 0 ? DSP_OP_VISION_FLASH_ATTENTION_FP16 : DSP_OP_VISION_ATTENTION_FP16;
+        std::vector<std::pair<int, int>> inputFds = {
+            HexagonBackend::getDevicePtr(Q), HexagonBackend::getDevicePtr(K), HexagonBackend::getDevicePtr(V),
+            validMask != nullptr ? HexagonBackend::getDevicePtr(validMask) : std::make_pair(-1, 0)};
+        mWorkspace.reset();
+        std::vector<std::pair<int, int>> outputFds = {HexagonBackend::getDevicePtr(output)};
+        std::vector<Tensor*> commandOutputs = {output};
+        if (dspOp == DSP_OP_VISION_FLASH_ATTENTION_FP16) {
+            const int maxThreads = static_cast<const HexagonRuntime*>(backend()->getRuntime())->info().maxThreads;
+            const size_t workspaceBytes =
+                visionFlashAttentionWorkspaceBytes(tokens, Q->length(2), headDim, maskStride, maxThreads);
+            if (workspaceBytes > INT_MAX) {
+                return NOT_SUPPORT;
+            }
+            params.workspaceBytes = (int)workspaceBytes;
+            mWorkspace.reset(Tensor::createDevice<int8_t>({(int)workspaceBytes}));
+            if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
+                mWorkspace.reset();
+                return OUT_OF_MEMORY;
+            }
+            outputFds.emplace_back(HexagonBackend::getDevicePtr(mWorkspace.get()));
+            commandOutputs.emplace_back(mWorkspace.get());
+        } else {
+            const size_t workspaceBytes = (size_t)tokens * sizeof(float) + 127;
+            if (workspaceBytes > INT_MAX) {
+                return NOT_SUPPORT;
+            }
+            params.workspaceBytes = (int)workspaceBytes;
+            mWorkspace.reset(Tensor::createDevice<int8_t>({(int)workspaceBytes}));
+            if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
+                mWorkspace.reset();
+                return OUT_OF_MEMORY;
+            }
+            outputFds.emplace_back(HexagonBackend::getDevicePtr(mWorkspace.get()));
+            commandOutputs.emplace_back(mWorkspace.get());
+        }
+        dst.emplace_back();
+        dst.back().build(static_cast<HexagonBackend*>(backend()), dspOp, &params, sizeof(params), inputFds, outputFds,
+                         {Q, K, V, validMask}, commandOutputs);
+        if (mWorkspace) {
+            backend()->onReleaseBuffer(mWorkspace.get(), Backend::DYNAMIC);
+        }
+        return NO_ERROR;
+    }
     if (mMeta != nullptr && streamingState) {
         return NOT_SUPPORT;
     }
@@ -197,7 +341,7 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
             chunk != V->length(1)) {
             return NOT_SUPPORT;
         }
-        const float scale = (mAttnScale == 0.0f) ? (1.0f / sqrt(headDim)) : mAttnScale;
+        const float scale = attentionScale(headDim);
         FlashAttentionBlockParam params = {batch, heads, tokens, chunk, headDim, scale};
 
         std::vector<Tensor*> commandOutputs;
@@ -294,7 +438,6 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
     int max_kv_len = mKVCacheManager->maxLength();
     int page_count = mKVCacheManager->pageCount();
     int page_size = mKVCacheManager->pageSize();
-    mMaxKVLen = max_kv_len;
     auto tableCode = ensurePageTableCapacity(page_count);
     if (tableCode != NO_ERROR) {
         return tableCode;
@@ -320,7 +463,21 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
         workspaceRows = groupedCausalRows;
     }
     const bool useFixedPageWorkspace = (page_size > 0) && (head_dim % 64 == 0);
-    const int workspaceKvLen = useFixedPageWorkspace ? HEXAGON_ATTN_FIXED_WORKSPACE_KV : max_kv_len;
+    // The grouped path stores a full score row of N columns, so the workspace has to follow the *current*
+    // KV extent up to its limit. max_kv_len is the cache capacity, which sticky pages keep at a past
+    // high-water mark, so it cannot be used here. Past the limit the page-by-page path only ever touches
+    // one page, hence the old fixed 2048.
+    // Without a KVMeta the DSP sees N = seq_current + seq_add = insert_len, not qo_len.
+    int kv_len_now = insert_len;
+    if (mMeta != nullptr) {
+        kv_len_now = mMeta->previous - mMeta->remove + mMeta->add;
+    }
+    const int workspaceKvLen =
+        useFixedPageWorkspace
+            ? ((kv_len_now > HEXAGON_ATTN_ONLINE_WORKSPACE_KV && kv_len_now <= HEXAGON_ATTN_FIXED_WORKSPACE_KV)
+                   ? kv_len_now
+                   : HEXAGON_ATTN_ONLINE_WORKSPACE_KV)
+            : max_kv_len;
     const int workspaceKvLenPadded = (workspaceKvLen + 31) / 32 * 32;
     const int head_dim_padded = (head_dim + 31) / 32 * 32;
     size_t total_bytes = 0;
@@ -352,7 +509,7 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
         return OUT_OF_MEMORY;
     }
 
-    float scale = (mAttnScale == 0.0f) ? (1.0f / sqrt(head_dim)) : mAttnScale;
+    float scale = attentionScale(head_dim);
 
     auto kDev = HexagonBackend::getDevicePtr(K);
     auto vDev = HexagonBackend::getDevicePtr(V);
@@ -384,8 +541,9 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
     int maskFd = maskDev.first;
     int maskOffset = maskDev.second;
 
-    FlashAttnParam params = {qo_len, seq_current, seq_add, n_heads, n_kv_heads, head_dim, scale, mask_stride,
-                             max_kv_len, page_count, page_size, mPageTableCapacity, 1};
+    FlashAttnParam params = {qo_len, seq_current,         seq_add,    n_heads,    n_kv_heads, head_dim,
+                             scale,  mask_stride,         max_kv_len, page_count, page_size,  mPageTableCapacity,
+                             1,      workspaceKvLenPadded};
 
     auto pageTableDev = HexagonBackend::getDevicePtr(mPageTable.get());
     std::vector<std::pair<int, int>> attnInputFds = {qDev, kDev, vDev, {maskFd, maskOffset}, pageTableDev};
@@ -407,7 +565,7 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
     if (!mValid) {
         return NOT_SUPPORT;
     }
-    if (mMeta == nullptr) {
+    if (mVisionState || mMeta == nullptr) {
         return HexagonExecution::onExecute(inputs, outputs);
     }
     const int seq_current = (int)mMeta->previous - (int)mMeta->remove;

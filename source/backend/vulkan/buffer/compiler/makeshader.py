@@ -497,7 +497,11 @@ def genMapFile(objs):
     cpp += 'void VulkanShaderMap::init() {\n'
     for obj in objs:
         name = obj.getFileName()
+        if name.startswith("glsl_indexed_linear_"):
+            cpp += '#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n'
         cpp += 'mMaps.insert(std::make_pair(\"'+ name + '", std::make_pair(' + name + ',' + name + '_len' ')));\n'
+        if name.startswith("glsl_indexed_linear_"):
+            cpp += '#endif\n'
     cpp += '}\n'
     cpp += '}\n'
     with open(mapFile, 'w') as f:
@@ -524,7 +528,11 @@ def genCppFile(objs, inc, dst):
             try:
                 with open(s, "r") as rf:
                     body = rf.read()
-                    if "GL_KHR_shader_subgroup" in body:
+                    # Cooperative-matrix / memory-scope shaders emit SPV_KHR_vulkan_memory_model, which needs
+                    # SPIR-V >= 1.3; without an explicit target-env glslang emits 1.0 and spirv-opt then rejects it
+                    # (falling back to unoptimized). Bump the target-env for these too, not just subgroup shaders.
+                    if ("GL_KHR_shader_subgroup" in body or "GL_KHR_cooperative_matrix" in body
+                            or "GL_KHR_memory_scope_semantics" in body):
                         target_env_args = ["--target-env", "vulkan1.1"]
             except:
                 target_env_args = []
@@ -555,7 +563,11 @@ def genCppFile(objs, inc, dst):
             rep = out.replace(os.sep,'_')
             rep = rep.replace('.','_')
             allContent = f.read().replace(rep, name)
+            if name.startswith("glsl_indexed_linear_"):
+                cpp += '#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n'
             cpp += 'const ' + allContent + '\n'
+            if name.startswith("glsl_indexed_linear_"):
+                cpp += '#endif\n'
         if os.path.exists(cpp_tmp_file) and os.path.isfile(cpp_tmp_file) :
             os.remove(cpp_tmp_file)
         if rm and os.path.exists(out) and os.path.isfile(out) :
@@ -572,8 +584,12 @@ def genHppFile(objs, fileName):
     for obj in objs:
         name = obj.getFileName()
         print(name)
+        if name.startswith("glsl_indexed_linear_"):
+            h += '#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n'
         h += "extern const unsigned char " + name + "[];\n";
         h += 'extern unsigned int ' + name + '_len;\n'
+        if name.startswith("glsl_indexed_linear_"):
+            h += '#endif\n'
     h += "#endif"
     with open(fileName, "w") as f:
         f.write(h)

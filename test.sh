@@ -677,8 +677,9 @@ local_build() {
         -DMNN_LOW_MEMORY=ON \
         -DMNN_SUPPORT_TRANSFORMER_FUSE=ON \
         -DMNN_BUILD_LLM=ON \
+        -DMNN_LLM_BUILD_TEST=ON \
         -DMNN_BUILD_CONVERTER=ON \
-        "${platform_args[@]}"
+        ${platform_args[@]+"${platform_args[@]}"}
     make -j"$(_host_jobs)"
     popd >/dev/null
     log_ok "host build complete"
@@ -775,6 +776,18 @@ local_run_stages() {
         _run_json_model_stages smokeA local "${PUBLIC_MODELS_DIR}"
     fi
 
+    # Engine unit tests that need no model: omni prompt parsing, qwen video frame
+    # sampling / resize, and the per-frame temporal vision mask fill. Runs before the LLM
+    # block so a missing model or no network cannot skip it. The binary is assert-free --
+    # it counts failures and exits non-zero -- because CI builds Release, where -DNDEBUG
+    # would compile assert() out and the test would pass unconditionally.
+    if [[ -x "${SCRIPT_DIR}/build/test_omni_video_prompt" ]]; then
+        run_stage "llm-engine-unit" -- bash -c \
+            "cd '${SCRIPT_DIR}/build' && ./test_omni_video_prompt"
+    else
+        skip_stage "llm-engine-unit" "test_omni_video_prompt not built (check MNN_LLM_BUILD_TEST)"
+    fi
+
     # LLM smoke test. Model provisioning is lazy: it happens here, after the
     # unit + smoke stages have already run, so those proceed even with no
     # network. A failed provision skips just this stage.
@@ -785,6 +798,15 @@ local_run_stages() {
     else
         run_stage "llm/${LLM_MODEL_NAME}" -- bash -c \
             "cd '${SCRIPT_DIR}/build' && ./llm_demo '${LLM_MODEL_DIR}/config.json' '${LLM_MODEL_DIR}/prompt.txt'"
+        # Multi-instance concurrency regression (2 threads x 2 rounds): guards
+        # against races on process-global state shared across Llm instances
+        # (see transformers/llm/engine/test/test_multi_instance.cpp).
+        if [[ -x "${SCRIPT_DIR}/build/test_multi_instance" ]]; then
+            run_stage "llm-multi/${LLM_MODEL_NAME}" -- bash -c \
+                "cd '${SCRIPT_DIR}/build' && ./test_multi_instance '${LLM_MODEL_DIR}/config.json' 2 2"
+        else
+            skip_stage "llm-multi/${LLM_MODEL_NAME}" "test_multi_instance not built (check MNN_LLM_BUILD_TEST)"
+        fi
     fi
 }
 
@@ -815,8 +837,9 @@ android_build() {
         -DMNN_LOW_MEMORY=true \
         -DMNN_SUPPORT_TRANSFORMER_FUSE=ON \
         -DMNN_BUILD_LLM=ON \
+        -DMNN_LLM_BUILD_TEST=ON \
         -DMNN_BUILD_CONVERTER=ON \
-        "${extra[@]}"
+        ${extra[@]+"${extra[@]}"}
     # build_64.sh hard-codes `make -j4`; respin with all cores so subsequent
     # incremental work uses full parallelism.
     make -j"$(_host_jobs)"
@@ -830,6 +853,8 @@ android_build() {
 ANDROID_BIN_LIST=(
     libllm.so
     llm_demo
+    test_multi_instance
+    test_omni_video_prompt
     libMNN.so
     libMNN_CL.so
     libMNN_Vulkan.so
@@ -1085,19 +1110,17 @@ _run_json_model_stages() {
     local section_root="${2:-android}"
     local models_dir="${3:-${DEVICE_PUBLIC_MODELS_DIR}}"
     local -a rows=()
-    local row
+    local row stage_rows
     case "${kind}" in
         smokeA)
-            while IFS= read -r row; do rows+=("${row}"); done \
-                < <(_emit_json_smoke_stages "${section_root}" smoke_a_stages "${models_dir}") ;;
+            stage_rows="$(_emit_json_smoke_stages "${section_root}" smoke_a_stages "${models_dir}")" || return 1 ;;
         smokeB)
-            while IFS= read -r row; do rows+=("${row}"); done \
-                < <(_emit_json_smoke_stages "${section_root}" smoke_b_stages "${models_dir}") ;;
+            stage_rows="$(_emit_json_smoke_stages "${section_root}" smoke_b_stages "${models_dir}")" || return 1 ;;
         bench)
-            while IFS= read -r row; do rows+=("${row}"); done \
-                < <(_emit_json_bench_stages "${section_root}" "${models_dir}") ;;
+            stage_rows="$(_emit_json_bench_stages "${section_root}" "${models_dir}")" || return 1 ;;
         *) return 1 ;;
     esac
+    while IFS= read -r row; do rows+=("${row}"); done <<<"${stage_rows}"
     local name filt binary argv runner
     for row in "${rows[@]}"; do
         IFS='|' read -r name filt binary argv <<<"${row}"
@@ -1219,10 +1242,11 @@ _run_json_stages() {
     local section="${1:-android}"
     local runner="${2:-_remote_run_test}"
     local -a rows=()
-    local row
+    local row stage_rows
+    stage_rows="$(_emit_json_stages "${section}")" || return 1
     while IFS= read -r row; do
         rows+=("${row}")
-    done < <(_emit_json_stages "${section}")
+    done <<<"${stage_rows}"
     local name filt skip argv
     for row in "${rows[@]}"; do
         IFS='|' read -r name filt skip argv <<<"${row}"
@@ -1250,6 +1274,14 @@ android_llm_test() {
     if ad shell "[ -f ${remote}/config.json ]" 2>/dev/null; then
         run_stage "llm/${LLM_MODEL_NAME}" -- ad shell \
             "cd ${DEVICE_DIR} && export LD_LIBRARY_PATH=. && ./llm_demo ${remote}/config.json ${remote}/prompt.txt"
+        # Multi-instance concurrency regression, mirrors the local llm-multi
+        # stage (2 threads x 2 rounds).
+        if ad shell "[ -x ${DEVICE_DIR}/test_multi_instance ]" 2>/dev/null; then
+            run_stage "llm-multi/${LLM_MODEL_NAME}" -- ad shell \
+                "cd ${DEVICE_DIR} && export LD_LIBRARY_PATH=. && ./test_multi_instance ${remote}/config.json 2 2"
+        else
+            skip_stage "llm-multi/${LLM_MODEL_NAME}" "test_multi_instance not on device (check MNN_LLM_BUILD_TEST)"
+        fi
     else
         skip_stage "llm/${LLM_MODEL_NAME}" "model dir absent on device"
     fi
@@ -1306,6 +1338,14 @@ drive_android() {
     # unit / smoke / bench stages run even with no network, and so a missing
     # model skips only this stage instead of aborting the run.
     if _filter_runs llm; then
+        # Model-independent engine unit test (see local_run_stages): runs whether or not
+        # provisioning succeeds, so it still guards the omni helpers offline.
+        if ad shell "[ -x ${DEVICE_DIR}/test_omni_video_prompt ]" 2>/dev/null; then
+            run_stage "llm-engine-unit" -- ad shell \
+                "cd ${DEVICE_DIR} && export LD_LIBRARY_PATH=. && ./test_omni_video_prompt"
+        else
+            skip_stage "llm-engine-unit" "test_omni_video_prompt not on device (check MNN_LLM_BUILD_TEST)"
+        fi
         if provision_llm_model; then
             push_llm_model
             android_llm_test

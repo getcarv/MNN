@@ -4,6 +4,8 @@
 - 模型导出：将torch模型导出为onnx，然后转换为mnn模型；导出tokenizer文件，embedding等文件；
 - 模型推理：支持导出的模型推理，支持LLM模型的文本生成；
 
+可选的长文本压缩见[Token压缩](#token压缩)，检索评测见[NeedleBench工具使用](#needlebench工具使用)。
+
 ## 快速开始
 
 ### **第一步：模型导出 (Export)**
@@ -228,7 +230,7 @@ python llmexport.py \
   ```
   编译完成后 `build/` 目录下会生成 `MNNConvert` 可执行文件，`llmexport.py` 默认会在 `../../../build/` 下查找该工具；也可以通过 `--mnnconvert` 选项显式指定 MNNConvert 路径。若未提供本地 MNNConvert，脚本会回退到 pymnn（需先安装 `pip install MNN`）。此方案目前支持导出4bit和8bit模型。
 
-  > **C4 融合与引擎兼容性**：`llmexport.py` 默认开启 Transformer C4 图融合，以减少布局转换并提升 CPU、Metal、OpenCL、CUDA 和 Vulkan 后端的推理性能。默认导出的模型依赖支持 C4 RoPE/Attention 布局的新版 MNN 引擎，无法在不包含相关实现的历史引擎上运行；可使用 `--disable_transformer_c4` 导出兼容模型。新引擎仍兼容旧的非 C4 模型。独立使用 `MNNConvert` 时 C4 融合同样默认开启，可通过 `--transformerFuseC4=0` 显式关闭。
+  > **C4 融合与引擎兼容性**：`llmexport.py` 默认开启 Transformer C4 图融合，以减少布局转换并提升 CPU、Metal、OpenCL、CUDA 和 Vulkan 后端的推理性能。默认导出的模型依赖支持 C4 RoPE/Attention 布局的新版 MNN 引擎，无法在不包含相关实现的历史引擎上运行；可使用 `--disable_transformer_c4` 导出兼容模型（该开关是总开关，会同时强制关闭下述所有 `fuse_*` 子融合，详见[图融合开关](#图融合开关)）。新引擎仍兼容旧的非 C4 模型。独立使用 `MNNConvert` 时 C4 融合同样默认开启，可通过 `--transformerFuseC4=0` 显式关闭。
 - 如果直接转为mnn模型遇到问题，或者需要其他bits数的量化（如5bit/6bit），可以先将模型先转为onnx模型，使用`--export onnx`，然后使用./MNNConvert工具将onnx模型转为mnn模型:
 
 ```
@@ -243,11 +245,18 @@ python llmexport.py \
 ### 参数
 执行 `python llmexport.py -h` 可查看参数：
 ```
-usage: llmexport.py [-h] --path PATH [--type TYPE] [--tokenizer_path TOKENIZER_PATH] [--lora_path LORA_PATH]
-                    [--gptq_path GPTQ_PATH] [--dst_path DST_PATH] [--verbose] [--test TEST] [--export EXPORT]
-                    [--onnx_slim] [--quant_bit QUANT_BIT] [--quant_block QUANT_BLOCK]
-                    [--lm_quant_bit LM_QUANT_BIT] [--mnnconvert MNNCONVERT] [--ppl] [--awq] [--omni] [--sym] [--seperate_embed]
-                    [--lora_split] [--disable_transformer_c4]
+usage: llmexport.py [-h] --path PATH [--type TYPE] [--tokenizer_path TOKENIZER_PATH] [--eagle_path EAGLE_PATH]
+                    [--dflash_path DFLASH_PATH] [--lora_path LORA_PATH] [--gptq_path GPTQ_PATH]
+                    [--dst_path DST_PATH] [--verbose] [--test TEST] [--export EXPORT] [--onnx_slim]
+                    [--quant_bit QUANT_BIT] [--quant_block QUANT_BLOCK] [--visual_quant_bit VISUAL_QUANT_BIT]
+                    [--visual_quant_block VISUAL_QUANT_BLOCK] [--lm_quant_bit LM_QUANT_BIT]
+                    [--lm_quant_block LM_QUANT_BLOCK] [--mnnconvert MNNCONVERT] [--ppl] [--awq] [--hqq] [--omni]
+                    [--transformer_fuse] [--disable_transformer_c4] [--group_conv_native] [--smooth] [--sym]
+                    [--scale_bit {16,32}] [--visual_sym] [--seperate_embed] [--lora_split]
+                    [--fuse_linear_attn_gate] [--disable_fuse_linear_attn_gate] [--disable_fuse_qkv_proj]
+                    [--disable_fuse_gate_up_proj] [--disable_fuse_ln_proj] [--calib_data CALIB_DATA]
+                    [--act_bit ACT_BIT] [--embed_bit {16,8,4}] [--act_sym] [--quant_config QUANT_CONFIG]
+                    [--generate_for_npu] [--skip_weight]
 
 llm_exporter
 
@@ -260,37 +269,95 @@ optional arguments:
   --type TYPE           type(`str`, *optional*):
                             The pretrain llm model type.
   --tokenizer_path TOKENIZER_PATH
-                        tokenizer path, defaut is `None` mean using `--path` value.
+                        tokenizer path, default is `None` mean using `--path` value.
+  --eagle_path EAGLE_PATH
+                        eagle model path, default is `None`
+  --dflash_path DFLASH_PATH
+                        dflash draft model path, default is `None`
   --lora_path LORA_PATH
-                        lora path, defaut is `None` mean not apply lora.
+                        lora path, default is `None` mean not apply lora.
   --gptq_path GPTQ_PATH
-                        gptq path, defaut is `None` mean not apply gptq.
-  --dst_path DST_PATH   export onnx/mnn model to path, defaut is `./model`.
+                        gptq path, default is `None` mean not apply gptq.
+  --dst_path DST_PATH   export onnx/mnn model to path, default is `./model`.
   --verbose             Whether or not to print verbose.
   --test TEST           test model inference with query `TEST`.
   --export EXPORT       export model to an onnx/mnn model.
   --onnx_slim           Whether or not to use onnx-slim.
   --quant_bit QUANT_BIT
-                        mnn quant bit, 4 or 8, default is 4.
+                        mnn quant bit, 2/3/4/8 (2 and 3 require ARMV86 i8mm + FP16), default is 4.
   --quant_block QUANT_BLOCK
-                        mnn quant block, 0 mean channle-wise, default is 128.
+                        mnn quant block, 0 mean channel-wise, default is 64.
   --visual_quant_bit VISUAL_QUANT_BIT
                         mnn visual model quant bit, 4 or 8, default is setting in utils/vision.py by different vit model.
   --visual_quant_block VISUAL_QUANT_BLOCK
                         mnn visual model quant block, 0 mean channle-wise, default is setting in utils/vision.py by different vit model.
   --lm_quant_bit LM_QUANT_BIT
                         mnn lm_head quant bit, 4 or 8, default is `quant_bit`.
+  --lm_quant_block LM_QUANT_BLOCK
+                        mnn lm_head quant block, 0 mean channle-wise, default is `quant_block`.
   --mnnconvert MNNCONVERT
                         local mnnconvert path, if invalid, using pymnn.
-  --disable_transformer_c4
-                        Disable LLM C4 graph fusion for compatibility with older runtimes.
   --ppl                 Whether or not to get all logits of input tokens.
   --awq                 Whether or not to use awq quant.
-  --sym                 Whether or not to using symmetric quant (without zeropoint), defualt is False.
-  --visual_sym          Whether or not to using symmetric quant (without zeropoint) for visual model, defualt is False.
-  --seperate_embed      For lm and embed shared model, whether or not to sepearte embed to avoid quant, defualt is False, if True, embed weight will be seperate to embeddingbf16.bin.
-  --lora_split          Whether or not export lora split, defualt is False.
+  --hqq                 Whether or not to use hqq quant.
+  --omni                Whether or not to use omni quant.
+  --transformer_fuse    Whether or not to fuse vision transformer op.
+  --disable_transformer_c4
+                        Disable LLM C4 graph fusion for compatibility with older runtimes.
+                        Also turns off every fused-op export that requires MNN_SUPPORT_TRANSFORMER_FUSE
+                        (fuse_qkv_proj / fuse_gate_up_proj / fuse_ln_proj / fuse_linear_attn_gate).
+  --group_conv_native   Whether or not to keep native group_conv.
+  --smooth              Whether or not to use smooth quant.
+  --sym                 Whether or not to using symmetric quant (without zeropoint), default is False.
+  --scale_bit {16,32}   Bit-width for quant scale/zero-point storage, default is 16 (fp16).
+  --visual_sym          Whether or not to using symmetric quant (without zeropoint) for visual model, default is False.
+  --seperate_embed      For lm and embed shared model, whether or not to sepearte embed to avoid quant, default is False, if True, embed weight will be seperate to embedding bf16.bin.
+  --lora_split          Whether or not export lora split, default is False.
+  --fuse_linear_attn_gate
+                        Fold linear-attention gate/beta constants into LinearAttentionParam, removing the
+                        exported softplus/sigmoid chain. On by default; implemented by CPU, Metal, CUDA and
+                        the buffer-mode OpenCL / Vulkan backends (image-mode OpenCL / Vulkan have no
+                        LinearAttention execution at all and already run it on CPU).
+  --disable_fuse_linear_attn_gate
+                        Disable the linear-attention gate fold. Needed for engines predating gate_fold
+                        support: they ignore the flag and consume the raw `a` projection as the decay gate,
+                        which is wrong output rather than a load error.
+  --disable_fuse_qkv_proj
+                        Do not let MNNConvert group shared-input q/k/v (and linear-attention) projections into one FusedLinear op.
+  --disable_fuse_gate_up_proj
+                        Do not let MNNConvert group dense SwiGLU gate/up projections into one FusedLinear op.
+  --disable_fuse_ln_proj
+                        Do not fold the block-input binary RMSNorm into fused projection ops (has_ln variant).
+  --calib_data CALIB_DATA
+                        calibration data path, default is `None` mean not use calib data.
+  --act_bit ACT_BIT     smooth quant act bit, 8 or 16, default is 16.
+  --embed_bit {16,8,4}  embedding export bit precision, choices are 16 (bf16), 8 (int8), 4 (int4), default is 16.
+  --act_sym             smooth quant act us sym or not, default asym.
+  --quant_config QUANT_CONFIG
+                        path to the JSON file for op-wise quantization configuration.
+  --generate_for_npu    Whether or not to generate model for NPU deployment, default is False.
+  --skip_weight         Whether or not to skip loading model weights, useful for testing export flow.
 ```
+
+### 图融合开关
+
+`llmexport.py` 提供一个总开关和四个子开关控制 Transformer 图融合，层级关系如下：
+
+| 开关 | 默认 | 说明 |
+|------|:---:|------|
+| `--disable_transformer_c4` | 开启（C4 融合） | **总开关**。关闭后强制关闭下面全部四个子融合，同时不再导出 fused RoPE，用于兼容不含 `MNN_SUPPORT_TRANSFORMER_FUSE` 实现的历史引擎 |
+| `--disable_fuse_qkv_proj` | 开启 | 单独关闭 q/k/v（及 linear-attention 四路）投影合并为一个 FusedLinear 算子 |
+| `--disable_fuse_gate_up_proj` | 开启 | 单独关闭 MLP SwiGLU gate/up 投影合并为一个 FusedLinear 算子 |
+| `--disable_fuse_ln_proj` | 开启 | 单独关闭块输入 RMSNorm 折叠进融合投影算子（has_ln 变体） |
+| `--disable_fuse_linear_attn_gate` | 开启 | 单独关闭 linear-attention 的 gate/beta 常量折叠进 LinearAttentionParam（消除导出图里的 softplus/sigmoid 链）。CPU、Metal、CUDA 以及 buffer 模式的 OpenCL / Vulkan 均已实现；image 模式的 OpenCL / Vulkan 没有 LinearAttention 实现，本来就在 CPU 上执行 |
+
+规则说明：
+
+- **总开关优先**：`--disable_transformer_c4` 生效时，四个子开关的取值一律被覆盖为关闭，即使显式传入了 `--fuse_linear_attn_gate` 也不会生效。
+- **lora_split 联动**：使用 `--lora_split` 时，`fuse_qkv_proj` 和 `fuse_gate_up_proj` 会被自动关闭（成员投影需保持独立以便逐投影匹配 lora 权重），`fuse_ln_proj` 不受影响。
+- **MNNConvert 侧映射**：前三个开关最终映射为 MNNConvert 参数 `--transformerFuseC4` / `--transformerFuseQkvProj` / `--transformerFuseGateUpProj` / `--transformerFuseLnProj`（1 开 0 关），独立使用 MNNConvert 时可直接指定。gate 折叠在 Python 侧导出时完成，没有对应的 MNNConvert 参数。
+- **旧引擎兼容**：`gate_fold` 打开后导出图里不再有 gate/beta 计算链，而它是 LinearAttentionParam 的新增字段——不认识该字段的历史引擎会把 raw `a` 投影直接当作 decay gate 使用，**结果错误且不会报错**。需要在这类引擎上运行时请传 `--disable_fuse_linear_attn_gate`。注意与 C4 新算子的区别：`FusedLinear` / `GatedRMSNorm` 在旧引擎上是加载即失败（响亮），gate 折叠是静默算错。
+
 
 
 ### 权重读取
@@ -660,6 +727,12 @@ messages.emplace_back("tool", R"({"temperature": 72, "condition": "sunny"})");
 ./llm_demo model_dir/llm.mnn prompt.txt
 ```
 
+`qwen3_tts_demo` 用于 Qwen3-TTS 文本转语音端到端示例，参数为：
+```
+./qwen3_tts_demo model_dir --text <text> [max_frames] [dump_dir] [language] --ref_audio <wav> [--normalize [target_peak]]
+```
+其中 `model_dir` 是 Qwen3-TTS MNN 模型目录，`text` 是要合成的文本，`max_frames` 是最多生成的 codec 帧数（默认 128，每帧约 80ms，长句可提高，遇到 EOS 会提前停止；设置过小会截断语音），`dump_dir` 用于保存 wav/bin 调试输出，`language` 默认是 `auto`，可选 `auto/chinese/english/german/italian/portuguese/spanish/japanese/korean/french/russian`，`--ref_audio <wav>` 必填，用于 speaker-embedding-only 音色克隆，加载时会用 soxr-like 高质量重采样器重采样到 24 kHz；不带 `--ref_audio` 的零 speaker embedding 路径不支持，评测参考音频需从 `https://modelscope.cn/datasets/huangzhengxiang/qwen3-tts-ref/resolve/master/qwen3_tts_ref.wav` 下载到 `transformers/llm/resource/audio/qwen3_tts_ref.wav`，`--normalize [target_peak]` 只对保存的 wav 做峰值归一化，不填值时为 1。
+
 - 对于视觉大模型，在prompt中嵌入图片输入
 ```
 <img>https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg</img>介绍一下图片里的内容
@@ -763,6 +836,182 @@ options:
 # 开启 KV-INT8 量化（Key+Value）
 ./llm_bench -m ./model/config.json -a metal -qa 2 -p 512 -n 128 -rep 5
 ```
+
+#### Token压缩
+
+编译时开启 `MNN_LLM_TOKEN_COMPRESS`（默认关闭），在模型 `config.json` 中设置：
+
+```json
+{"token_compress":64000,"reuse_kv":false,"prompt_cache":false,"kvcache_mmap":false}
+```
+
+`token_compress` 缺省或 `0` 关闭；正整数表示触发阈值和压缩后完整输入的 Token 上限，包含模板特殊 Token，
+不是压缩比例。负数、浮点数及超出整数范围的值为配置错误。未编入此功能时忽略该参数。
+
+文本和 ChatMessages 输入在模板渲染、分词后按 Token 统计特征选取完整句子，不使用问题相关性或答案。
+自动模式只压缩特殊 Token 之间最长的文本段，保留其首尾边界、其他消息和特殊 Token；
+选段保持原顺序，缺口以 `[…]` 标记。其余消息及必留句子超过预算时失败，不截断。
+未超过上限时 Token ID 不变；直接传入 Token ID、embedding 或 forward 的低级接口不受影响。
+
+当前支持纯文本请求，包括多模态模型的纯文本输入；含图像、音频或视频的请求仍走原有路径，不做压缩。
+不用于 talker。须关闭 `reuse_kv`、`prompt_cache` 和 `kvcache_mmap`，
+每次从完整请求重新压缩。这是输入压缩，不是模型原生上下文扩展。
+
+#### NeedleBench工具使用
+
+用于测试长上下文检索，支持读取完整正文或运行时构造长文本。后端、线程数和 prefill chunk 等配置读取模型的 `config.json`。
+
+编译时开启 `MNN_LLM_TOKEN_COMPRESS`（默认关闭），在仓库根目录执行：
+
+```bash
+cmake -S . -B build -DMNN_BUILD_LLM=ON -DMNN_LOW_MEMORY=ON -DMNN_LLM_TOKEN_COMPRESS=ON -DMNN_LLM_BUILD_DEMO=ON
+cmake --build build --target needlebench -j4
+```
+
+##### 快速开始
+
+推荐用测试条目和填充语料两个 JSONL，运行时拼接长文本。例如，只测第一条并压缩到不超过 64K：
+
+```bash
+build/needlebench -m MODEL/config.json -c cases.jsonl -b corpus.jsonl \
+  -o results.jsonl -ac -p 64000 -l 1
+```
+
+- `cases.jsonl`：针句、问题和正文构造参数，不需要保存每条 1M 正文。
+- `corpus.jsonl`：共享的填充语料，通过 `-b` / `--background` 指定，不要求放在 `data` 目录。
+
+这种两文件用法必须传 `--background`。只有输入已包含完整正文（`context` / `context_file`），
+或已经配置了语料路径（`corpus_file` / `data_dir`）时，才可以省略。
+
+##### needlebench参数列表
+
+```text
+./needlebench -m config.json -c cases.jsonl -o results.jsonl [options]
+
+options:
+  -m,  --model FILE       模型 config.json（必填）
+  -c,  --cases FILE       测试条目 JSONL 或数据集配置 JSON（必填）
+  -o,  --output FILE      新的结果 JSONL 路径（必填）
+  -b,  --background FILE  背景语料 JSONL，覆盖 case 中的 corpus_file
+  -p,  --max-input N      完整输入的 Token 上限，含模板（默认 64000）
+  -n,  --max-new N        最大生成 Token 数（默认 1024）
+  -l,  --limit N          只运行前 N 条（默认全部）
+  -ac, --auto-compress    使用 LLM 自动压缩路径；不指定时仅压缩正文
+  -co, --compress-only    只检查压缩，不加载模型权重或推理
+  -nc, --no-compress      不压缩，仍检查输入上限；不能与 --auto-compress 同用
+  -tr, --trace            在结果中保存压缩 Token ID 和选段信息
+  -h,  --help             显示帮助，不加载 tokenizer 或模型
+```
+
+所有参数均通过选项指定，不再接受位置参数；长短参数等价，可以混用，顺序不限。
+例如 `-m config.json -c cases.jsonl -o results.jsonl` 等价于
+`--model config.json --cases cases.jsonl --output results.jsonl`。
+
+##### 输入数据
+
+###### 运行时构造（推荐）
+
+填充语料每行是 `{"text":"一段背景文本"}`。中英文语料放在同一文件时，可加 `"corpus":"English"` 或
+`"corpus":"Chinese"` 分组，组内按文件顺序读取。逐条 case 用 `context_builder.corpus` 选择对应组，例如：
+
+```json
+{"case_id":"example","context_builder":{"corpus":"English","background_tokens":1000000,"insert_at":500000,"insert_text":"\nNeedle sentence.\n"},"suffix":"\nQuestion?","arg2":"answer"}
+```
+
+`--background` 是命令行路径，相对当前工作目录；case 里不用写语料路径。
+`cases.jsonl` 也可直接使用 [NeedleBench Single-Needle 原始针文件](https://huggingface.co/datasets/opencompass/NeedleBench/tree/main) `needles.jsonl`，
+按其 `language` 选择语料组，默认每条构造 1M、针位 50%、seed=42；这不会复现已有冻结 case 的不同针位和提示词。
+
+程序按组内语料顺序用换行拼接、分词，循环扩展到 `background_tokens`，在背景 Token 索引 `insert_at` 处插入 `insert_text`。
+背景预算不含针、问题和模板；`insert_at` 范围为 `[0, background_tokens]`，不是百分比。
+针句需要的前后换行须显式给出。可选 `order` 固定组内非空语料记录的零基索引完整排列；
+`trim_head_chars` / `trim_tail_chars` 默认 0，按 Unicode 字符裁剪背景首尾。
+
+case 也可以直接配置 `context_builder.corpus_file`，此时不用传 `--background`：
+
+```json
+{"case_id":"example","context_builder":{"corpus_file":"corpus.jsonl","background_tokens":1000000,"insert_at":500000,"insert_text":"\n针句。\n"},"suffix":"\n原问题","arg2":"答案关键词"}
+```
+
+###### 已有完整长文本
+
+这种用法不需要填充语料，也不用传 `--background`：
+
+```bash
+build/needlebench -m MODEL/config.json -c prepared.jsonl -o results.jsonl -ac -l 1
+```
+
+`prepared.jsonl` 每行给一个 case，例如：
+
+```json
+{"case_id":"example","context_file":"context.txt","suffix":"\n原问题","arg2":"答案关键词"}
+```
+
+`context_file` 是已构造好的 UTF-8 正文；也可直接用字符串字段 `context`。
+`prefix`、`suffix` 可用同名 `*_file` 读取。`case_id` 必须唯一，`arg2`、`needle` 可选，仅用于评分/保针审计。
+`context`、`context_file`、`context_builder` 必须且只能选一个，同一字段不能同时给内联值和文件。
+
+###### 数据集配置（兼容）
+
+原有数据集配置仍支持。下载后的目录包含 `needles.jsonl`、`PaulGrahamEssays.jsonl` 和 `zh_finance.jsonl`，保存一个 `bench.json`：
+
+```json
+{"data_dir":"NeedleBench","length":1000000,"depths":[10,50,90],"seed":42}
+```
+
+`data_dir` 相对 `bench.json` 所在目录；只测一种语言时可加 `"language":"English"` 或 `"language":"Chinese"`。
+`length` 是原始完整输入的 Token 上限（含针、问题和模板），程序尽量贴近该值，允许少于上限最多 8 Token。
+`depths` 是针在背景中的百分比位置，取值 `[0,100]` 且不重复；每条针在每个位置各生成一条 case。
+省略时默认 `length=1000000`、`depths=[50]`、`seed=42`，测试中英文全部针。
+背景文章按 `seed + 针记录的零基索引` 确定排列，语言筛选不改变索引；`--limit` 按生成后的请求条数计数。
+
+原始针句和问题不改写，使用 `<document>\n正文\n</document>\n\n原问题` 作为 user 消息，不添加系统提醒。
+该入口使用本工具的 `hf-single-v1` 构造协议，不等同于 OpenCompass 的完整长度/深度网格、提示词和评分；
+不同构造协议的成绩不要直接混用。
+
+HF 入口结果中的 `case` 已保存完整构造参数，逐行提取后即可按 JSONL 重放；须使用相同语料和 tokenizer。
+
+###### 路径规则
+
+输入内部的 `context_file`、`prefix_file`、`suffix_file`、`corpus_file` 和 `data_dir` 都相对输入文件所在目录。
+命令行上的路径（包括 `--background`）相对当前工作目录；绝对路径保持不变。不需要切换到输入目录再运行。
+
+##### 运行示例
+
+```bash
+# 查看帮助，不加载 tokenizer 或模型
+build/needlebench --help
+
+# 原始长文本 → 压缩到 64K → 模型回答
+build/needlebench -m MODEL/config.json -c cases.jsonl -b corpus.jsonl -o results.jsonl -ac -p 64000
+
+# 只检查前 3 条的压缩结果，不加载模型权重
+build/needlebench -m MODEL/config.json -c cases.jsonl -b corpus.jsonl -o check.jsonl -ac -co -l 3
+```
+
+`--max-input`、`--max-new`、`--limit` 均须为正整数。测试工具以 `--max-input` 为准，
+无需另设模型 `config.json` 中的 `token_compress`。
+
+结果文件须使用新路径，逐条记录 Token 数、模型输出、构造/压缩/推理耗时及进程累计峰值 RSS。
+终端逐条打印耗时，结束时汇总，例如：
+
+```text
+time(s): total=126.300 load=1.200 construct=0.800 compress=3.100 inference=120.500 prefill=117.000 decode=0.400
+```
+
+单位均为秒。汇总行的 `total` 从进入程序计至汇总输出前，包含初始化和结果写入，
+不含退出时的模型和后端资源释放；在命令前加 `/usr/bin/time -p`，可用 `real` 查看完整进程耗时。
+`load` 为模型加载耗时，
+`construct`、`compress`、`inference` 为各条累计的构造、压缩检查、推理耗时；
+自动模式下 `inference` 也包含运行时分词和压缩。`prefill`、`decode` 是推理内部耗时，不要与 `inference` 重复相加。
+只检查压缩时，`load`、`inference`、`prefill`、`decode` 为 0。
+
+自动模式使用模型实际的模板和分词压缩路径，推理前核对 Token ID 和输入上限，再把已核对的 Token 交给模型；
+不会把超长原文直接送入 prefill。`prompt` 保留原始输入，`rendered_prompt` 是压缩后的完整文本，
+`--trace` 的 `compressed_tokens` 是实际输入 Token ID。其他模式的 `token_spans` 是正文 Token 半开区间。
+
+默认关闭 thinking、使用 greedy 解码。运行错误、Token 数不一致、空输出或生成预算耗尽标为无效并停止，
+不作为普通失分。`keyword_hit` 按 `arg2` 对最终答案做精确子串匹配，不等同于官方 NeedleBench 评分。
 
 #### 多Prompt场景下KVCache选择性复用
 rollback_demo提供了多Prompt场景下自行选择复用部分kvcache的示例代码。
@@ -1062,6 +1311,7 @@ make -j16
 | `--cache_path` | str | `tmp` | 转换过程中的临时缓存目录 |
 | `--chunk_size` | int | `128` | NPU 的 chunk 大小 |
 | `--max_history_token` | int | `0` | 最大历史 token 数，0 表示不限制 |
+| `--reuse_config_qnn_json` | bool | (选填) | 是否复用config_qnn.json |
 
 ##### 用法一：转换 LLM 语言模型
 
@@ -1104,6 +1354,8 @@ python3 npu/generate_llm_qnn.py \
 ```
 
 转换完成后，会在模型目录下生成 `qnn/` 子目录和 `config_qnn.json`（其中 `visual_model` 字段指向转换后的 QNN 视觉模型）。
+
+> **注意**: `--reuse_config_qnn_json` 用于llm/visual均使用npu推理场景,该参数对先转换llm或visual没有限制，只需在第二次转换时带上`--resue_config_qnn_json`即可。
 
 ##### 用法三：使用自定义 input_json 转换任意模型
 

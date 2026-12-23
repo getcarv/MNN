@@ -85,7 +85,7 @@ function (download_kleidiai_and_collect_sources)
     endif()
 
     set(MNN_KLEIDIAI_DIR "${_MNN_KLEIDIAI_CMAKE_LIST_DIR}/../source/backend/cpu/kleidiai")
-    if(NOT EXISTS "${MNN_KLEIDIAI_DIR}/mnn_kleidiai.cpp")
+    if(NOT EXISTS "${MNN_KLEIDIAI_DIR}/KleidiAIConvInt8.cpp")
         # These sources live inside the MNN repo itself (committed alongside this
         # file), so a correctly-resolved path always finds them. Reaching here means
         # the MNN checkout is incomplete/corrupted, not an external dependency issue
@@ -94,9 +94,7 @@ function (download_kleidiai_and_collect_sources)
                             "Your MNN checkout looks incomplete; update it to a version that "
                             "includes source/backend/cpu/kleidiai, or pass -DMNN_KLEIDIAI=OFF.")
     endif()
-    list(APPEND MNN_KLEIDIAI_INTEGRATION_SOURCES
-        ${MNN_KLEIDIAI_DIR}/mnn_kleidiai.cpp
-        ${MNN_KLEIDIAI_DIR}/mnn_kleidiai_util.cpp
+    set(MNN_KLEIDIAI_INTEGRATION_SOURCES
         ${MNN_KLEIDIAI_DIR}/KleidiAIConvolution.cpp
         ${MNN_KLEIDIAI_DIR}/KleidiAIConvolutionDepthwise.cpp
         ${MNN_KLEIDIAI_DIR}/KleidiAIConvInt8.cpp
@@ -112,6 +110,7 @@ function (download_kleidiai_and_collect_sources)
         ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/
         ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/
         ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/
+        ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f32_f16p_qai4c32p/
         ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/
         ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/pack/
         ${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f32_f32p_f32p/
@@ -227,6 +226,20 @@ function (download_kleidiai_and_collect_sources)
         "${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/*dot_asm.S"
     )
     list(APPEND KLEIDIAI_FILES_SME2 ${matmul_clamp_f32_qsi8d32p_qai4c32p_sme2_sources})
+
+    # The direct FP32 -> packed FP16 int4 path is not in the pinned 1.16.0
+    # release. Enable it only for a supplied source tree containing the complete
+    # extension; stock releases retain the supported dynamic-quant SME path.
+    set(_direct_pack "${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/pack/kai_lhs_pack_f16pmrx4_f32_neon")
+    set(_direct_matmul "${KLEIDIAI_SRC_DIR}/kai/ukernels/matmul/matmul_clamp_f32_f16p_qai4c32p/kai_matmul_clamp_f32_f16p1vlx4_qai4c32p4vlx4_1vlx4vl_sme2_mopa")
+    if(EXISTS "${_direct_pack}.h" AND EXISTS "${_direct_pack}.c"
+       AND EXISTS "${_direct_matmul}.h" AND EXISTS "${_direct_matmul}.c"
+       AND EXISTS "${_direct_matmul}_asm.S")
+        list(APPEND MNN_SOURCES_KLEIDIAI "${_direct_pack}.c")
+        list(APPEND KLEIDIAI_FILES_SME2 "${_direct_matmul}.c" "${_direct_matmul}_asm.S")
+        set_property(SOURCE "${MNN_KLEIDIAI_DIR}/KleidiAIConvInt8.cpp" APPEND PROPERTY
+            COMPILE_DEFINITIONS MNN_KLEIDIAI_F16_PACKED_INT4=1)
+    endif()
 
     file(GLOB dwconv_pack_sources
         "${KLEIDIAI_SRC_DIR}/kai/ukernels/dwconv/pack/*.c"

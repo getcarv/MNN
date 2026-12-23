@@ -36,7 +36,7 @@ class FakeLinear(torch.nn.Module):
 class FusedAttentionOp(torch.autograd.Function):
     @staticmethod
     def symbolic(g, query, key, value, attention_mask, output_dim, kv_cache, name, layer_index,
-                 kv_shared_layer_index, head_dim):
+                 kv_shared_layer_index, head_dim, attention_sink):
         # These become the operator attributes.
         kwargs = {
             "output_dim_i": output_dim,
@@ -47,14 +47,17 @@ class FusedAttentionOp(torch.autograd.Function):
             "head_dim_i": head_dim,
         }
         from torch.onnx.symbolic_helper import _get_tensor_sizes
-        out_sizes = _get_tensor_sizes(query)
-        out_sizes[-1] = output_dim
+        out_sizes = _get_tensor_sizes(query)[:2] + [output_dim]
         output_type = query.type().with_sizes(out_sizes)
-        return g.op("LlmExporter::FusedAttention", query, key, value, attention_mask, **kwargs).setType(output_type)
+        inputs = [query, key, value, attention_mask]
+        from torch.onnx.symbolic_helper import _is_none
+        if not _is_none(attention_sink):
+            inputs.append(attention_sink)
+        return g.op("LlmExporter::FusedAttention", *inputs, **kwargs).setType(output_type)
 
     @staticmethod
     def forward(ctx, query, key, value, attention_mask, output_dim, kv_cache, name, layer_index,
-                kv_shared_layer_index, head_dim):
+                kv_shared_layer_index, head_dim, attention_sink):
         out_shape = list(query.shape)[:2] + [output_dim]
         return query.new_zeros(out_shape)
 
@@ -69,10 +72,10 @@ class FusedAttention(torch.nn.Module):
         self.kv_shared_layer_index = kv_shared_layer_index
         self.head_dim = int(head_dim)
 
-    def forward(self, query, key, value, attention_mask):
+    def forward(self, query, key, value, attention_mask, attention_sink=None):
         return FusedAttentionOp.apply(
             query, key, value, attention_mask, self.hidden_size, self.kv_cache, self.name,
-            self.layer_index, self.kv_shared_layer_index, self.head_dim)
+            self.layer_index, self.kv_shared_layer_index, self.head_dim, attention_sink)
 
 class FusedRoPEOp(torch.autograd.Function):
     @staticmethod
@@ -147,32 +150,42 @@ class FusedRoPE(torch.nn.Module):
             self.name,
         )
 
-class MoEOp(torch.autograd.Function):
+class IndexedLinearOp(torch.autograd.Function):
     @staticmethod
-    def symbolic(g, hidden_states, routing_weights, selected_experts, num_experts, top_k, layer_id):
+    def symbolic(g, hidden_states, selected_experts, out_features, input_mode, name, fusedActivation, up_name):
         kwargs = {
-            "num_experts_i": num_experts,
-            "top_k_i": top_k,
-            "layer_id_i": layer_id
+            "out_features_i": out_features,
+            "input_mode_i": input_mode,
+            "name_s": name,
+            "fusedActivation_i": int(fusedActivation),
+            "up_name_s": up_name,
         }
         from torch.onnx.symbolic_helper import _get_tensor_sizes
-        out_sizes = _get_tensor_sizes(hidden_states)
+        out_sizes = _get_tensor_sizes(selected_experts) + [out_features]
         output_type = hidden_states.type().with_sizes(out_sizes)
-        return g.op("LlmExporter::MoE", hidden_states, routing_weights, selected_experts, **kwargs).setType(output_type)
+        return g.op("LlmExporter::IndexedLinear", hidden_states, selected_experts, **kwargs).setType(output_type)
 
     @staticmethod
-    def forward(ctx, hidden_states, routing_weights, selected_experts, num_experts, top_k, layer_id):
-        return hidden_states
+    def forward(ctx, hidden_states, selected_experts, out_features, input_mode, name, fusedActivation, up_name):
+        return hidden_states.new_zeros((*selected_experts.shape, out_features))
 
-class MoE(torch.nn.Module):
-    def __init__(self, num_experts, top_k, layer_id):
-        super(MoE, self).__init__()
-        self.num_experts = num_experts
-        self.top_k = top_k
-        self.layer_id = layer_id
 
-    def forward(self, hidden_states, routing_weights, selected_experts):
-        return MoEOp.apply(hidden_states, routing_weights, selected_experts, self.num_experts, self.top_k, self.layer_id)
+class IndexedLinear(torch.nn.Module):
+    """Weight-free export placeholder; the converter writes the expert bank."""
+    SILU = 34  # UnaryOpOperation.SILU in schema/default/TensorflowOp.fbs.
+
+    def __init__(self, in_features, out_features, input_mode, name):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.input_mode = input_mode
+        self.name = name
+        self.fusedActivation = -1
+        self.up_name = ''
+
+    def forward(self, hidden_states, selected_experts):
+        return IndexedLinearOp.apply(hidden_states, selected_experts, self.out_features, self.input_mode, self.name,
+                                     self.fusedActivation, self.up_name)
 
 class FusedLinearAttentionOp(torch.autograd.Function):
     """
@@ -204,7 +217,8 @@ class FusedLinearAttentionOp(torch.autograd.Function):
     """
     @staticmethod
     def symbolic(g, qkv, gate, beta, conv_weight, name, attn_type,
-                 num_k_heads, num_v_heads, head_k_dim, head_v_dim, use_qk_l2norm):
+                 num_k_heads, num_v_heads, head_k_dim, head_v_dim, use_qk_l2norm,
+                 gate_fold=0, gate_coef=None, gate_bias=None):
         kwargs = {
             "name_s": name,
             "attn_type_s": attn_type,
@@ -212,8 +226,15 @@ class FusedLinearAttentionOp(torch.autograd.Function):
             "num_v_heads_i": num_v_heads,
             "head_k_dim_i": head_k_dim,
             "head_v_dim_i": head_v_dim,
-            "use_qk_l2norm_i": int(use_qk_l2norm)
+            "use_qk_l2norm_i": int(use_qk_l2norm),
+            "gate_fold_i": int(gate_fold),
         }
+        if gate_fold and gate_coef is not None:
+            # _f suffix + list value: _add_attribute auto-promotes to a FLOATS
+            # attribute named gate_coef (its pattern rejects a literal _fs).
+            kwargs["gate_coef_f"] = list(gate_coef)
+        if gate_fold and gate_bias is not None:
+            kwargs["gate_bias_f"] = list(gate_bias)
         inputs = [qkv, gate, beta, conv_weight]
         from torch.onnx.symbolic_helper import _get_tensor_sizes
         qkv_sizes = _get_tensor_sizes(qkv)
@@ -228,7 +249,8 @@ class FusedLinearAttentionOp(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, qkv, gate, beta, conv_weight, name, attn_type,
-                num_k_heads, num_v_heads, head_k_dim, head_v_dim, use_qk_l2norm):
+                num_k_heads, num_v_heads, head_k_dim, head_v_dim, use_qk_l2norm,
+                gate_fold=0, gate_coef=None, gate_bias=None):
         # Dummy forward: return correct output shape
         # qkv: [B, D, L] -> output: [B, L, num_v_heads, head_v_dim]
         batch_size = qkv.shape[0]
@@ -236,7 +258,8 @@ class FusedLinearAttentionOp(torch.autograd.Function):
         return qkv.new_zeros([batch_size, seq_len, num_v_heads, head_v_dim])
 
 class FusedLinearAttention(torch.nn.Module):
-    def __init__(self, name, attn_type, num_k_heads, num_v_heads, head_k_dim, head_v_dim, use_qk_l2norm):
+    def __init__(self, name, attn_type, num_k_heads, num_v_heads, head_k_dim, head_v_dim, use_qk_l2norm,
+                 gate_fold=False, gate_coef=None, gate_bias=None):
         super(FusedLinearAttention, self).__init__()
         self.name = name
         self.attn_type = attn_type
@@ -245,8 +268,12 @@ class FusedLinearAttention(torch.nn.Module):
         self.head_k_dim = head_k_dim
         self.head_v_dim = head_v_dim
         self.use_qk_l2norm = use_qk_l2norm
+        self.gate_fold = gate_fold
+        self.gate_coef = gate_coef
+        self.gate_bias = gate_bias
 
     def forward(self, qkv, gate, beta, conv_weight):
         return FusedLinearAttentionOp.apply(qkv, gate, beta, conv_weight, self.name,
                                       self.attn_type, self.num_k_heads, self.num_v_heads,
-                                      self.head_k_dim, self.head_v_dim, self.use_qk_l2norm)
+                                      self.head_k_dim, self.head_v_dim, self.use_qk_l2norm,
+                                      self.gate_fold, self.gate_coef, self.gate_bias)

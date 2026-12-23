@@ -19,6 +19,7 @@
 #include <MNN/ErrorCode.hpp>
 #include <vector>
 #include <queue>
+#include <set>
 #include <unordered_map>
 //#include "MNNMetalContext.h"
 #include "MetalCache_generated.h"
@@ -28,6 +29,7 @@ using namespace MetalCache;
 namespace MNN {
 
 class MetalConvolution1x1; // forward declaration for Gate/Up fusion
+class MetalRaster;         // forward declaration for the gated-norm fold leader
 
 // Compile with -DMNN_SESSION_CPU_TRACE: cumulative CPU-side timers for the op encode path
 // and command-buffer waits, printed at process exit. Quantifies the
@@ -68,7 +70,7 @@ public:
     void *context() const {
         return mContext;
     }
-    bool supportSimdGroupReduce() {
+    bool supportSimdGroupReduce() const {
         return mSimdGroupReduce;
     }
     bool supportSimdGroupMatrix() {
@@ -85,6 +87,14 @@ public:
     bool preferM64Gemm() {
         return mPreferM64Gemm;
     }
+    // High-bandwidth M4 tier: M4 Pro, verified as architecture applegpu_g16s.
+    // Its DRAM feeds ~273 GB/s vs M4 base's ~120, so a decode-SDPA dispatch wants
+    // twice the in-flight threads to saturate it: threadgroup*nsg product 512
+    // instead of 256. Max/Ultra are deliberately NOT included (unmeasured); see
+    // the note at the assignment in MetalBackend.mm. Resolved at runtime init.
+    bool isHighBandwidthM4() {
+        return mHighBandwidthM4;
+    }
     void setGpuMode(const int cl_mode_num);
     void setCommandQueue(id<MTLCommandQueue> queue, bool userSync);
     id<MTLCommandQueue> getCommandQueue() const {
@@ -97,7 +107,11 @@ public:
     std::pair<const void*, size_t> makeCache(TunedInfo* info);
     bool setCache(std::pair<const void*, size_t> cache);
     id<MTLComputePipelineState> findPipeline(const std::vector<std::string>& keys) const;
+    // A nil pipeline is remembered as a compile failure rather than dropped, so
+    // callers can skip retrying a shader that cannot build. Without this a
+    // failing optional fusion re-compiles from source on every resize.
     void insertPipeline(const std::vector<std::string>& keys, id<MTLComputePipelineState> pipeline) const;
+    bool pipelineCompileFailed(const std::vector<std::string>& keys) const;
     MetalTuneLevel getTuneLevel() {
         return mTuneLevel;
     }
@@ -112,6 +126,7 @@ public:
     virtual CompilerType onGetCompilerType() const override {
         return Compiler_Loop;
     }
+    virtual int onGetRuntimeStatus(RuntimeStatus statusEnum) const override;
     virtual float onGetMemoryInMB() override;
 
     virtual std::pair<const void*, size_t> onGetCache() override;
@@ -153,13 +168,23 @@ private:
     TunedInfo* mTunedInfo;
     BackendConfig mDefaultConfig;
     mutable std::map<std::vector<std::string>, id<MTLComputePipelineState>> mCachePipeine;
+    mutable std::set<std::vector<std::string>> mFailedPipeline;
 private:
     bool mSimdGroupReduce;
     bool mSimdGroupMatrix;
     bool mTensorOps;
     bool mPreferInShaderPrefillDequant = false;
     bool mPreferM64Gemm = false;
+    bool mHighBandwidthM4 = false;
     size_t mMaxThreadSize;
+    // Sticky session failure: set when a committed command buffer completes
+    // with an error (e.g. discarded by iOS as kIOGPUCommandBufferCallback
+    // ErrorInnocentVictim during GPU memory-pressure recovery). Unlike
+    // pExecutionStatus this is never auto-reset by commit(): the discard
+    // silently dropped kernel writes, so every tensor produced afterwards is
+    // potentially corrupt and all later device->host reads must fail instead
+    // of returning garbage. onSync gates on it.
+    mutable bool mCommandBufferFailed = false;
 };
 
 
@@ -215,6 +240,12 @@ public:
     static uint8_t* getMemPtr(const MemChunk& chunk);
     static void setBuffer(id<MTLBuffer> buffer, int offset, id<MTLComputeCommandEncoder> encoder, int index);
     static std::pair<id<MTLBuffer>, int> getBuffer(const MNN::Tensor* tensor);
+    // Point `tensor` at `owner`'s allocation, `byteOffset` past owner's own start,
+    // releasing whatever `tensor` held. For fused executions that lay several
+    // tensors into one allocation; the caller must keep `owner` alive at least as
+    // long as `tensor` is read, and must re-apply this after every resize (the
+    // allocator re-assigns the aliased tensors from scratch).
+    static void aliasTensor(const Tensor* tensor, const Tensor* owner, size_t byteOffset);
     size_t getTensorSizeInBytes(const Tensor* tensor) const;
     virtual bool onSelectDynamicAllocator(int index, int maxIndex) override;
     id<MTLBuffer> getHostBuffer(size_t size) const;
@@ -272,6 +303,8 @@ public:
         return mRuntime->mStaticAllocator.get();
     }
     id<MTLCommandBuffer> getCommandBufferForBufferCopy() const;
+    // commit() joins these handlers before their source state can be reused.
+    void addCompletedHandler(MTLCommandBufferHandler handler) const;
 
     bool isCmdBufferCommit();
 #if MNN_METAL_OP_PROFILE
@@ -335,59 +368,64 @@ public:
         return mSupportTensorCoopInput;
     }
 
-    // Gate/Up projection fusion: register Conv1x1 execution for its output tensor
-    void registerConv1x1ForOutput(const Tensor* output, MetalConvolution1x1* exe) {
-        mOutputToConv1x1[output] = exe;
-    }
-    MetalConvolution1x1* findConv1x1ForOutput(const Tensor* output) const {
-        auto it = mOutputToConv1x1.find(output);
-        return it != mOutputToConv1x1.end() ? it->second : nullptr;
-    }
-
-    // QKV fusion: register Conv1x1 grouped by input tensor for later matching
-    struct QKVCandidate {
-        MetalConvolution1x1* conv;
-        const Tensor* output;
-        int outputChannel;
+    // Export-time fused projection ops (FusedLinear) establish their
+    // own leader/follower wiring from the exported member order. They must do it
+    // after the allocator's compute(), because the setup re-homes follower
+    // outputs to STATIC, so they register here and onResizeEnd calls them back.
+    class FusedProjFusionHost {
+    public:
+        virtual ~FusedProjFusionHost() = default;
+        virtual void setupFusion() = 0;
     };
-    void registerConv1x1ForQKV(const Tensor* input, MetalConvolution1x1* conv, const Tensor* output, int outputChannel) {
-        mInputToConv1x1Group[input].push_back({conv, output, outputChannel});
+    void registerFusedProj(FusedProjFusionHost* host) {
+        mFusedProjs.push_back(host);
     }
+    // True when two tensors share backing memory. Any fusion that folds a
+    // producer into a consumer must check that the producer's inputs were not
+    // reused as the consumer's outputs: legal under the unfused schedule, but a
+    // read/write race once both live in one dispatch.
+    // Not static: the span of a tensor is getTensorSizeInBytes(), which needs the
+    // backend's fp16 mode, and an under-reported span misses real aliases.
+    bool tensorsOverlap(const Tensor* a, const Tensor* b) const;
 
-    // LayerNorm+Conv1x1 fusion: register LN by its normalized output for matching
-    struct LayerNormFusionInfo {
-        const Tensor* hiddenInput;      // LN inputs[1] → Conv1x1's in (buffer 0)
-        const Tensor* residualInput;    // LN inputs[0] → ln_residual_in (buffer 20)
-        const Tensor* residualOutput;   // LN outputs[0] → ln_residual_out (buffer 22)
-        std::shared_ptr<Tensor> gamma;  // LN gamma tensor (float4 data)
-        float eps;
-        bool* fusedFlag;                // points to MetalLayerNorm::mIsFused
+    // LinearAttention gate/beta fold, declared by the exported
+    // LinearAttentionParam (gate_fold). The op fills the request from its param;
+    // the backend only re-homes the raw a/b inputs.
+    struct LinearAttnFoldRequest {
+        const Tensor* gate = nullptr;   // LinearAttention inputs[1]
+        const Tensor* beta = nullptr;   // LinearAttention inputs[2]
+        int numHeads = 0;
+        const Tensor* rawA = nullptr;   // bound instead of gate
+        const Tensor* rawB = nullptr;   // bound instead of beta
+        std::vector<float> gateCoef;    // -exp(A_log)[h]
+        std::vector<float> gateBias;    // dt_bias[h]
+        bool gateFolded = false;
+        bool betaFolded = false;
+        // Set by LinearAttention when the model carries gate_fold in its param.
+        bool exportFold = false;
     };
-    void registerLayerNorm(const Tensor* normalizedOutput, const LayerNormFusionInfo& info) {
-        mLayernormMap[normalizedOutput] = info;
+    void registerLinearAttnFold(LinearAttnFoldRequest* req) {
+        mLinearAttnFolds.push_back(req);
     }
-    void matchLNFusions();  // called in onResizeEnd
-    void matchQKVFusions(); // called in onResizeEnd
+    ErrorCode applyLinearAttnGateFolds(); // called in onResizeEnd
 
     void clearConv1x1Map() {
-        mOutputToConv1x1.clear();
-        mInputToConv1x1Group.clear();
-        mLayernormMap.clear();
+        mFusedProjs.clear();
+        mLinearAttnFolds.clear();
     }
 private:
     BackendConfig::MemoryMode mMemoryMode;
     bool mSupportTensorApi = false;
     bool mSupportTensorCoopInput = false;
-    // Gate/Up fusion: maps output tensor to its Conv1x1 execution
-    std::unordered_map<const Tensor*, MetalConvolution1x1*> mOutputToConv1x1;
-    // QKV fusion: maps input tensor to group of Conv1x1 candidates
-    std::unordered_map<const Tensor*, std::vector<QKVCandidate>> mInputToConv1x1Group;
-    std::unordered_map<const Tensor*, LayerNormFusionInfo> mLayernormMap;
+    // Export-time fused projections, in resize order
+    std::vector<FusedProjFusionHost*> mFusedProjs;
+    std::vector<LinearAttnFoldRequest*> mLinearAttnFolds;
 private:
     MetalRuntimeAllocator::MetalBufferAlloc mEmptyMem;
     id<MTLCommandBuffer> getCommandBufferForNet() const;
     id<MTLComputeCommandEncoder> encoder_net() const;
     mutable id<MTLCommandBuffer> _commandBuffer = nil;
+    mutable bool mWaitForCompletedHandlers = false;
     // Per-backend fence: the last command buffer THIS backend committed.
     // onResizeBegin only needs to wait for our own in-flight work before
     // resetting our allocator; draining the shared runtime's last commit
