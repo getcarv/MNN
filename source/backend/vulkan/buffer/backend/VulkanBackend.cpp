@@ -27,6 +27,10 @@
 
 namespace MNN {
 
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+void registerVulkanIndexedLinearCreator();
+#endif
+
 static std::map<OpType, VulkanBackend::Creator*>* gCreator = nullptr;
 
 // Creator
@@ -97,6 +101,9 @@ static void _copyTensorToBuffer(const Tensor* source, const VulkanBuffer* dest, 
 }
 
 VulkanBackend::VulkanBackend(const VulkanRuntime* runtime) : Backend(MNN_FORWARD_VULKAN) {
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    registerVulkanIndexedLinearCreator();
+#endif
     mRuntime = runtime;
     mDirect = (mRuntime->mGpuMode & MNNGpuMode::MNN_GPU_RECORD_BATCH) == 0;
     mUseFP16 = (mRuntime->mPrecision != BackendConfig::Precision_High && mRuntime->mDevice->getFP16Support());
@@ -549,6 +556,15 @@ bool VulkanBackend::addCreator(OpType t, Creator* c) {
     auto allKind = getCreatorMap();
     allKind->insert(std::make_pair(t, c));
     return true;
+}
+
+VulkanBackend::Creator* VulkanBackend::getCreator(OpType t) {
+    auto allKind = getCreatorMap();
+    auto iter = allKind->find(t);
+    if (iter == allKind->end()) {
+        return nullptr;
+    }
+    return iter->second;
 }
 
 bool VulkanBackend::onGetTensorInfo(const Tensor* tensor, void* dstInfo) {

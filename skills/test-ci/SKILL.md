@@ -9,7 +9,7 @@ This skill is an **index**. Pick the document that matches the task and follow i
 
 | Document | Use when |
 |----------|----------|
-| [`test-suite.md`](test-suite.md) | Run the regression / CI suite — static checks, host (local) tests, the on-device **Android** arm64 matrix (`./test.sh` + `test_stages.json`); add / select / retune a test stage; audit stale CI scripts; add a new operator test. |
+| [`test-suite.md`](test-suite.md) | Run the regression / CI suite — static checks, host (local) tests, the on-device **Android** arm64 matrix (`./test.sh` + `test_stages.json`); add / select / retune a test stage; audit stale CI scripts; add a new test. |
 | [`ios-llm-bench.md`](ios-llm-bench.md) | Benchmark LLM prefill/decode speed on a real **iPhone/iPad** (`ios_llm_bench.sh`); compare branches on iOS Metal/CPU; verify Metal kernel changes on device. |
 
 The two tracks are independent: Android/host regression testing goes through
@@ -116,6 +116,28 @@ prompt long enough to cross backend prefill branch thresholds. This catches
 real exported-graph layout bugs where an op test covers only the output format,
 but the graph also changes an input tensor format.
 
+### macOS Metal answer A/B checks
+
+For answer-level comparisons between two macOS Metal runtimes:
+
+* A Metal config does not prove that Metal ran. In a restricted execution
+  context, `MTLCreateSystemDefaultDevice()` may return `nil`, after which
+  `llm_demo` prints `Init Metal Error` / `Can't Find type=1 backend, use 0
+  instead` and silently produces a plausible CPU answer. Run in a GPU-visible
+  context and fail the case on either fallback marker.
+* Use the same exported model, prompt bytes, backend settings and greedy
+  sampler on both sides. Isolate each runtime's `tmp_path` / working directory
+  so cache reuse cannot cross the A/B boundary.
+* Decide the multi-line prompt contract before running. `llm_demo` normally
+  treats every non-empty line as a separate prompt; if one file is intended to
+  be one long prompt, flatten or use an explicitly one-line-aware runner and
+  record the transformed-input checksum.
+* Fixed token limits can stop in the middle of a UTF-8 token and can leave code
+  answers incomplete. Exact matches are strong evidence, but low character
+  similarity after an early greedy fork needs semantic review. For code
+  prompts, use a large enough budget and compile/test the extracted code before
+  claiming functional correctness.
+
 ## Configuring stages
 
 Editing [`test_stages.json`](../../test_stages.json) is the supported way to
@@ -151,13 +173,16 @@ recommending deletion:
   `test_stages.json` self-documentation, developer docs, skill docs, and code
   comments in the same change so the old entrypoint disappears completely.
 
-## Adding a new operator test
+## Adding a new test
 
-1. Write the C++ test under `test/op/` (one file, registered with
-   `MNNTestSuiteRegister`). The full template + conventions are in
-   [`docs/testing.md`](../../docs/testing.md) § "新增算子测试".
-2. If its name prefix matches an existing stage (e.g. `op/*`), it is picked up
-   automatically — no JSON change needed. Otherwise add a dedicated stage.
+For bugfixes, first apply the [unit-test submission policy](test-suite.md#bugfix-单测提交原则):
+keep development-only tests local, and commit a new test only when its necessity has been reviewed and justified.
+
+See [`test-suite.md`](test-suite.md) § "Adding a new test" for the full steps.
+Two traps worth knowing up front: `test/CMakeLists.txt` globs sources at
+**configure** time, so a new test file needs a `cmake` re-run before it exists in
+`run_test.out`; and `run_test.out` prints an all-passed line even when the filter
+matched nothing, so confirm `passed:N`.
 
 For deeper work on operators themselves, see the
 [`add-new-op`](../add-new-op/SKILL.md) skill.

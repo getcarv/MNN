@@ -25,6 +25,10 @@
 namespace MNN {
 namespace CUDA {
 
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+void registerCUDAIndexedLinear();
+#endif
+
 std::map<OpType, CUDABackend::Creator*>* gCreator() {
     static std::map<OpType, CUDABackend::Creator*>* creators = nullptr;
     static std::once_flag gOnce;
@@ -79,6 +83,22 @@ bool CUDARuntimeWrapper::onSetCache(const void* buffer, size_t size) {//set Cach
     return mCUDARuntime->setCache(std::make_pair(buffer, size));
 }
 
+int CUDARuntimeWrapper::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
+    switch (statusEnum) {
+        case STATUS_SUPPORT_FUSED_PROJ:
+            // FusedProjExecution (composite) is compiled with the transformer
+            // fuse ops; without it the geometry must keep decomposing the op.
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+            return 1;
+#else
+            return 0;
+#endif
+        default:
+            break;
+    }
+    return 0;
+}
+
 Backend* CUDARuntimeWrapper::onCreate(const BackendConfig* config, Backend* origin) const {
 #ifdef LOG_VERBOSE
     MNN_PRINT("cudaruntime:%p, create CUDABackend\n", this);
@@ -115,6 +135,9 @@ CUDABackend::CUDABackend(const Runtime* runtime,
                         std::shared_ptr<CUDARuntime> rt,
                         int precision, BackendConfig::MemoryMode memory)
     : Backend(MNN_FORWARD_CUDA) {
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    registerCUDAIndexedLinear();
+#endif
 #ifdef LOG_VERBOSE
         MNN_PRINT("cuda backend create\n");
 #endif
@@ -222,7 +245,9 @@ Backend::MemObj* CUDABackend::onAcquire(const Tensor* nativeTensor, StorageType 
 }
 
 bool CUDABackend::onClearBuffer() {
-    mCache.reset();
+    // release() not reset(): RasterExecution holds the cached mid tensors until its next
+    // resize, so their MemObj must be freed while the pool still owns the chunks.
+    mCache.release();
     mBufferPool->release(true);
     return true;
 }

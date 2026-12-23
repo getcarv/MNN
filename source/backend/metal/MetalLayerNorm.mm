@@ -10,6 +10,7 @@
 #import "backend/metal/MNNMetalContext.h"
 #import "backend/metal/MetalBackend.hpp"
 #import "LayerNormSimdGroupShader.hpp"
+#import "backend/metal/MetalEnv.hpp"
 #import "core/TensorUtils.hpp"
 
 #if MNN_METAL_ENABLED
@@ -80,6 +81,38 @@ std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *
     return res;
 }
 
+int MetalLayerNorm::rmsSimdGroups(int legacy) const {
+    // One row == one threadgroup. At prefill `mOutside` is the token count, so the
+    // dispatch already has plenty of threadgroups and a wider one only steals
+    // occupancy; at decode `mOutside` is 1 and the entire norm runs as a single
+    // threadgroup, which is where extra simdgroups buy real parallelism.
+    if (mOutside > 1) {
+        return legacy;
+    }
+    // Below this the row cannot keep even the legacy lanes busy, and the extra
+    // threadgroup barrier costs more than the split saves.
+    constexpr int kMinChannelUnit = 128;
+    if (mChannelUnit < kMinChannelUnit) {
+        return legacy;
+    }
+    // Keep the wide-row decode shape identical on M4 and M5.
+    return 8;
+}
+
+int MetalLayerNorm::rmsTokensPerGroup() const {
+    // One threadgroup per token wastes a threadgroup slot on 32 threads. Packing
+    // several tokens into one threadgroup keeps the per-simdgroup work and the
+    // reduction identical while cutting the threadgroup count by the same
+    // factor. Only pays once there are far more tokens than the pack width, so
+    // decode (mOutside == 1) stays on the one-threadgroup-per-token form.
+    constexpr int kMinOutside = 256;
+    if (mOutside < kMinOutside) {
+        return 1;
+    }
+    const int env = MetalEnv::get().lnRowParallel;
+    return (env >= 1 && env <= 32) ? env : 1;
+}
+
 ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     mIsFused = false;
     auto backend = static_cast<MetalBackend *>(this->backend());
@@ -142,15 +175,38 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                 };
                 std::vector<std::string> baseKeys = {"layernorm_sg_reduce", ftype};
                 if(mResource->mRMSNorm) {
+                    const int tokensPerTg = rmsTokensPerGroup();
+                    const bool rowParallel = tokensPerTg > 1;
+                    const bool tokenLane = MetalEnv::get().lnTokenLane && mOutside >= 32;
+                    const int simds = rowParallel ? tokensPerTg : rmsSimdGroups(2);
+                    const int sumReread = MetalEnv::get().lnSumReread ? 1 : 0;
+                    const char* fname = tokenLane    ? "binary_layernorm_c4_rms_tok_sg"
+                                      : rowParallel ? "binary_layernorm_c4_rms_row_sg"
+                                                    : "binary_layernorm_c4_rms_sg";
                     auto keys = baseKeys;
-                    keys.emplace_back("binary_layernorm_c4_rms_sg");
+                    keys.emplace_back(fname);
+                    keys.emplace_back(std::to_string(simds));
+                    keys.emplace_back(std::to_string(sumReread));
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_c4_rms_sg", option);
+                        auto rmsOption = [[MTLCompileOptions alloc] init];
+                        rmsOption.preprocessorMacros = @{
+                            @"ftype" : @(ftype.c_str()),
+                            @"ftype4" : @(ftype4.c_str()),
+                            @"LN_SIMDS" : @(simds),
+                            @"LN_SUM_REREAD" : @(sumReread),
+                        };
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, fname, rmsOption);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
-                    mThreads = std::make_pair(MTLSizeMake(1, mOutside, 1), MTLSizeMake(64, 1, 1));
+                    if (tokenLane) {
+                        mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(mOutside, simds * 32), 1), MTLSizeMake(simds * 32, 1, 1));
+                    } else if (rowParallel) {
+                        mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(mOutside, simds), 1), MTLSizeMake(simds * 32, 1, 1));
+                    } else {
+                        mThreads = std::make_pair(MTLSizeMake(1, mOutside, 1), MTLSizeMake(simds * 32, 1, 1));
+                    }
                 } else {
                     auto keys = baseKeys;
                     keys.emplace_back("binary_layernorm_c4_sg");
@@ -186,15 +242,30 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
             };
             std::vector<std::string> baseKeys = {"layernorm_sg_reduce", ftype};
             if(mResource->mRMSNorm) {
+                const int tokensPerTg = rmsTokensPerGroup();
+                const bool rowParallel = tokensPerTg > 1;
+                const int simds = rowParallel ? tokensPerTg : rmsSimdGroups(1);
+                const char* fname = rowParallel ? "layernorm_c4_rms_row_sg" : "layernorm_c4_rms_sg";
                 auto keys = baseKeys;
-                keys.emplace_back("layernorm_c4_rms_sg");
+                keys.emplace_back(fname);
+                keys.emplace_back(std::to_string(simds));
                 auto pipeline = rt->findPipeline(keys);
                 if (nil == pipeline) {
-                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_c4_rms_sg", option);
+                    auto rmsOption = [[MTLCompileOptions alloc] init];
+                    rmsOption.preprocessorMacros = @{
+                        @"ftype" : @(ftype.c_str()),
+                        @"ftype4" : @(ftype4.c_str()),
+                        @"LN_SIMDS" : @(simds),
+                    };
+                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, fname, rmsOption);
                     rt->insertPipeline(keys, pipeline);
                 }
                 mPipeline = pipeline;
-                mThreads = std::make_pair(MTLSizeMake(1, mOutside, 1), MTLSizeMake(32, 1, 1));
+                if (rowParallel) {
+                    mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(mOutside, simds), 1), MTLSizeMake(simds * 32, 1, 1));
+                } else {
+                    mThreads = std::make_pair(MTLSizeMake(1, mOutside, 1), MTLSizeMake(simds * 32, 1, 1));
+                }
             } else {
                 auto keys = baseKeys;
                 keys.emplace_back("layernorm_c4_sg");
@@ -355,19 +426,6 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
             }
             mThreads = [context computeBestGroupAndLocal:mPipeline threads:MTLSizeMake((NSUInteger)inside, (NSUInteger)mOutside, 1)];
         }
-    }
-
-    // Register binary RMSNorm for potential LN+Conv1x1 fusion
-    if (mIsNC4HW4 && inputs.size() == 2 && outputs.size() == 2 &&
-        mResource->mRMSNorm && mResource->mHasGammaBeta) {
-        MetalBackend::LayerNormFusionInfo info;
-        info.hiddenInput = inputs[1];      // hidden state (output of attention/o_proj)
-        info.residualInput = inputs[0];    // previous residual
-        info.residualOutput = outputs[0];  // sum = residual + hidden
-        info.gamma = mResource->mGammaBuffer;
-        info.eps = mResource->mEps;
-        info.fusedFlag = &mIsFused;
-        backend->registerLayerNorm(outputs[1], info);  // outputs[1] = normalized
     }
 
     return NO_ERROR;

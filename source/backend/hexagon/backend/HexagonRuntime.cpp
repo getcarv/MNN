@@ -33,12 +33,18 @@ static std::vector<HexagonBuffer*>& dspMappedBuffers() {
     return buffers;
 }
 
+static std::unordered_map<int, HexagonBuffer*>& dspBuffersByFd() {
+    static std::unordered_map<int, HexagonBuffer*> buffers;
+    return buffers;
+}
+
 static void registerDspMappedBuffer(HexagonBuffer* buffer) {
     if (buffer == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> lock(dspMappedBuffersMutex());
     dspMappedBuffers().push_back(buffer);
+    dspBuffersByFd()[buffer->fd] = buffer;
 }
 
 static void unregisterDspMappedBuffer(HexagonBuffer* buffer) {
@@ -48,11 +54,18 @@ static void unregisterDspMappedBuffer(HexagonBuffer* buffer) {
     std::lock_guard<std::mutex> lock(dspMappedBuffersMutex());
     auto& buffers = dspMappedBuffers();
     buffers.erase(std::remove(buffers.begin(), buffers.end(), buffer), buffers.end());
+    dspBuffersByFd().erase(buffer->fd);
 }
 
 static std::vector<HexagonBuffer*> snapshotDspMappedBuffers() {
     std::lock_guard<std::mutex> lock(dspMappedBuffersMutex());
     return dspMappedBuffers();
+}
+
+static HexagonBuffer* findDspBuffer(int fd) {
+    std::lock_guard<std::mutex> lock(dspMappedBuffersMutex());
+    auto iter = dspBuffersByFd().find(fd);
+    return iter == dspBuffersByFd().end() ? nullptr : iter->second;
 }
 
 class HexagonMmapManager {
@@ -370,9 +383,7 @@ private:
 
 class HexagonAllocator : public BufferAllocator::Allocator {
 public:
-    HexagonAllocator() {
-        // Do nothing
-    }
+    explicit HexagonAllocator(bool lazyMap = false) : mLazyMap(lazyMap) {}
     virtual ~ HexagonAllocator() = default;
     virtual MemChunk onAlloc(size_t size, size_t align) override {
 #ifdef MNN_HEXAGON_ASAN
@@ -406,17 +417,19 @@ public:
         buf->ptr = data;
         buf->fd = fd;
         buf->size = mappedSize;
+        buf->lazyMap = mLazyMap;
 #ifdef MNN_HEXAGON_ASAN
         buf->requestedSize = requestedSize;
         buf->guardSize = mappedSize - requestedSize;
         buf->guardValue = gHexagonAsanGuardValue;
         hexagonAsanInitGuard(buf);
 #endif
-        if (!gMmapManager().map(CDSP_DOMAIN_ID, buf)) {
+        if (!buf->lazyMap && !gMmapManager().map(CDSP_DOMAIN_ID, buf)) {
             rpcmem_free(data);
             delete buf;
             return MemChunk((void*)nullptr);
         }
+        buf->mapped = !buf->lazyMap;
         registerDspMappedBuffer(buf);
 //        MNN_PRINT("[Hexagon] Alloc %d, size=%d\n", buf->fd, buf->size);
         return buf;
@@ -431,11 +444,15 @@ public:
 #ifdef MNN_HEXAGON_ASAN
         hexagonAsanCheckGuard(buf, "release");
 #endif
-        gMmapManager().unmap(CDSP_DOMAIN_ID, buf);
+        if (buf->mapped) {
+            gMmapManager().unmap(CDSP_DOMAIN_ID, buf);
+            buf->mapped = false;
+        }
         rpcmem_free(buf->ptr);
         delete buf;
     }
 private:
+    bool mLazyMap = false;
 };
 
 // Host-side DSP backend context: owns the FastRPC driver, the dlopen handle of
@@ -693,6 +710,10 @@ void HexagonRuntime::addSyncRecord(std::vector<SyncTensorRecord>& records, int f
 }
 
 void HexagonRuntime::markHostInput(int fd, int offset, int size) const {
+    auto buffer = findDspBuffer(fd);
+    if (buffer != nullptr && buffer->lazyMap) {
+        return;
+    }
     addSyncRecord(mPendingHostInputs, fd, offset, size);
 }
 
@@ -718,6 +739,40 @@ bool HexagonRuntime::hasPendingHexagonWrite(int fd, int offset, int size) const 
         const int64_t recordEnd = recordBegin + record.size;
         if (begin < recordEnd && recordBegin < end) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool HexagonRuntime::pendingCommandTouches(int fd, int offset, int size) const {
+    if (fd < 0 || size <= 0 || mCommandGroup == nullptr) {
+        return false;
+    }
+    const int64_t begin = offset;
+    const int64_t end = begin + size;
+    for (int idx = 0; idx < mCommandGroupCount; ++idx) {
+        const int cmdFd = mCommandGroup->commands[idx * gCommandEntrySize];
+        const int cmdOffset = mCommandGroup->commands[idx * gCommandEntrySize + 1];
+        auto buffer = findDspBuffer(cmdFd);
+        if (buffer == nullptr || buffer->ptr == nullptr) {
+            // Cannot inspect it, so assume the worst.
+            return true;
+        }
+        auto command = flatbuffers::GetRoot<DSPCOMMAND::Command>((uint8_t*)buffer->ptr + cmdOffset);
+        for (auto tensors : {command->inputs(), command->outputs()}) {
+            if (tensors == nullptr) {
+                continue;
+            }
+            for (auto t : *tensors) {
+                if (t->fd() != fd) {
+                    continue;
+                }
+                const int64_t tBegin = t->offset();
+                const int64_t tEnd = tBegin + (t->size() > 0 ? t->size() : 1);
+                if (begin < tEnd && tBegin < end) {
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -781,13 +836,63 @@ void HexagonRuntime::recordCopyBuffer(int direction, size_t bytes, uint64_t us, 
 }
 #endif
 
-void HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const {
+bool HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const {
     if (mCommandGroup == nullptr || cmdChunk.first == nullptr) {
-        return;
+        return false;
     }
     MNN_ASSERT(cmdSize <= MAX_MSG_SIZE);
     if (mCommandGroupCount >= gCommandGroupCapacity) {
         flushCommand();
+    }
+    std::vector<HexagonBuffer*> commandWeights;
+    // Only FP16 weights go to the lazy allocator (see HexagonConvolution::create), so for any
+    // quantized model nothing is ever lazily mapped and this scan can never find anything. Skip it
+    // wholesale in that case: it parses the command and calls findDspBuffer per tensor, which takes
+    // a global mutex, and pushCommand runs for every command of every token.
+    if (mLazyWeightAlloc && mLazyWeightAlloc->totalSize() > 0) {
+        auto command = flatbuffers::GetRoot<DSPCOMMAND::Command>(HexagonBackend::getPtr(cmdChunk));
+        auto collectWeights =
+            [&commandWeights](const flatbuffers::Vector<flatbuffers::Offset<DSPCOMMAND::Tensor>>* tensors) {
+                if (tensors == nullptr) {
+                    return;
+                }
+                for (auto tensor : *tensors) {
+                    auto buffer = findDspBuffer(tensor->fd());
+                    if (buffer == nullptr || !buffer->lazyMap) {
+                        continue;
+                    }
+                    if (std::find(commandWeights.begin(), commandWeights.end(), buffer) == commandWeights.end()) {
+                        commandWeights.push_back(buffer);
+                    }
+                }
+            };
+        collectWeights(command->inputs());
+        collectWeights(command->outputs());
+    }
+    constexpr size_t kCommandWeightMapLimit = 256 * 1024 * 1024;
+    size_t additionalBytes = 0;
+    for (auto buffer : commandWeights) {
+        if (std::find(mCommandWeightBuffers.begin(), mCommandWeightBuffers.end(), buffer) ==
+            mCommandWeightBuffers.end()) {
+            additionalBytes += buffer->size;
+        }
+    }
+    if (mCommandGroupCount > 0 && mCommandWeightBytes + additionalBytes > kCommandWeightMapLimit) {
+        flushCommand();
+    }
+    for (auto buffer : commandWeights) {
+        if (std::find(mCommandWeightBuffers.begin(), mCommandWeightBuffers.end(), buffer) !=
+            mCommandWeightBuffers.end()) {
+            continue;
+        }
+        if (!gMmapManager().map(CDSP_DOMAIN_ID, buffer)) {
+            MNN_ERROR("[Hexagon] failed to map command weight fd=%d size=%zu\n", buffer->fd, buffer->size);
+            return false;
+        }
+        buffer->mapped = true;
+        mCommandWeightBuffers.push_back(buffer);
+        mCommandWeightBytes += buffer->size;
+        addSyncRecord(mPendingHostInputs, buffer->fd, 0, static_cast<int>(buffer->size));
     }
     MemChunk queuedChunk = cmdChunk;
     if (needCopy) {
@@ -799,7 +904,7 @@ void HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool nee
         }
         if (queuedChunk.first == nullptr) {
             MNN_ERROR("[Hexagon] pushCommand: failed to allocate queued command\n");
-            return;
+            return false;
         }
         ::memcpy(HexagonBackend::getPtr(queuedChunk), HexagonBackend::getPtr(cmdChunk), cmdSize);
         mQueuedCommandChunks.emplace_back(queuedChunk);
@@ -822,6 +927,7 @@ void HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool nee
     if (mCommandGroupCount >= gCommandGroupCapacity) {
         flushCommand();
     }
+    return true;
 }
 
 void HexagonRuntime::flushCommand() const {
@@ -980,6 +1086,14 @@ void HexagonRuntime::flushCommand() const {
     mPendingHostInputs.clear();
     mPendingHostOutputs.clear();
     mPendingHexagonOutputs.clear();
+    for (auto buffer : mCommandWeightBuffers) {
+        if (buffer != nullptr && buffer->mapped) {
+            gMmapManager().unmap(CDSP_DOMAIN_ID, buffer);
+            buffer->mapped = false;
+        }
+    }
+    mCommandWeightBuffers.clear();
+    mCommandWeightBytes = 0;
     mCommandGroupCount = 0;
     mCommandSerial++;
     if (mCommandSerial == 0) {
@@ -991,11 +1105,12 @@ float HexagonRuntime::onGetMemoryInMB() {
     auto staticMemoryInMB = mStaticAlloc->totalSize() / 1024.0f / 1024.0f;
     auto commandMemoryInMB = mCommandAlloc->totalSize() / 1024.0f / 1024.0f;
     auto weightInMB = mWeightAlloc->totalSize()  / 1024.0f / 1024.0f;
+    auto lazyWeightInMB = mLazyWeightAlloc->totalSize() / 1024.0f / 1024.0f;
     float dynamicMemoryInMB = 0.0f;
 //    for (auto& buf : mDynamic) {
 //        dynamicMemoryInMB += buf.currentSize / 1024.0f / 1024.0f;
 //    }
-    return staticMemoryInMB + dynamicMemoryInMB + commandMemoryInMB + weightInMB;
+    return staticMemoryInMB + dynamicMemoryInMB + commandMemoryInMB + weightInMB + lazyWeightInMB;
 }
 
 HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
@@ -1009,7 +1124,13 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
     std::shared_ptr<EagerBufferAllocator::Allocator> allocator(new HexagonAllocator());
     constexpr size_t staticMinAllocSize = 16 * 1024 * 1024;
     constexpr size_t commandMinAllocSize = 4 * 1024 * 1024;
-    constexpr size_t weightMinAllocSize = 16 * 1024 * 1024;
+    constexpr size_t weightMinAllocSize = 64 * 1024 * 1024;
+    // Each weight tensor is DMA'd to VTCM as one large block, so where it starts inside the chunk
+    // decides how many DSP MMU pages that block straddles. Measured on Qwen3.5-0.8B (v79, -rep 5,
+    // alternating): tg128 71.9 at 128 B, 74.4 at 4 KB, 75.6 at 64 KB; pp512 moves the same way but
+    // only by 0.6%. Keep it at a DSP large-page boundary; the padding is negligible next to the
+    // MB-sized tensors.
+    constexpr size_t weightAllocAlign = 64 * 1024;
     std::shared_ptr<BufferAllocator> staticAlloc(new EagerBufferAllocator(allocator, 128, staticMinAllocSize));
 #ifdef MNN_HEXAGON_ASAN
     staticAlloc = asanWrapAllocator(staticAlloc, "static");
@@ -1044,6 +1165,7 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
         if (buf == nullptr) {
             MNN_ERROR("[Hexagon] failed to allocate HTP info buffer\n");
         } else {
+            ::memset((uint8_t*)buf->ptr + infoMem.second, 0, 256);
 #ifdef MNN_GPU_TIME_PROFILE
         int err = 0;
         {
@@ -1081,11 +1203,19 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
             releaseDspPower(context);
         }
     }
-    std::shared_ptr<BufferAllocator> weightAlloc(new EagerBufferAllocator(allocator, 128, weightMinAllocSize));
+    std::shared_ptr<BufferAllocator> weightAlloc(
+        new EagerBufferAllocator(allocator, weightAllocAlign, weightMinAllocSize));
 #ifdef MNN_HEXAGON_ASAN
     weightAlloc = asanWrapAllocator(weightAlloc, "weight");
 #endif
     mWeightAlloc = weightAlloc;
+    std::shared_ptr<EagerBufferAllocator::Allocator> lazyWeightAllocator(new HexagonAllocator(true));
+    std::shared_ptr<BufferAllocator> lazyWeightAlloc(
+        new EagerBufferAllocator(lazyWeightAllocator, 128, weightMinAllocSize));
+#ifdef MNN_HEXAGON_ASAN
+    lazyWeightAlloc = asanWrapAllocator(lazyWeightAlloc, "lazy_weight");
+#endif
+    mLazyWeightAlloc = lazyWeightAlloc;
     if (mInfo.maxThreads <= 0) {
         mInfo.maxThreads = 1;
     }
@@ -1204,6 +1334,7 @@ HexagonRuntime::~HexagonRuntime() {
 
     mDynamicBuffer.release();
     mDynamicBuffer.root.reset();
+    mLazyWeightAlloc.reset();
     mWeightAlloc.reset();
     mCommandAlloc.reset();
     mStaticAlloc.reset();
@@ -1243,9 +1374,17 @@ void HexagonRuntime::onGabageCollect(int level) {
     if (level >= 100 && mWeightAlloc) {
         mWeightAlloc->release(false);
     }
-    if (level >= 100) {
-        mDynamicBuffer.release();
+    if (level >= 100 && mLazyWeightAlloc) {
+        mLazyWeightAlloc->release(false);
     }
+    // The shared dynamic pool root is deliberately NOT released here. The LLM engine runs a full
+    // gc after every prefill, and releasing the root made the next forward realloc it: once the
+    // decode phase had carved the freed chunk up for its own (much smaller) pool, prefill's
+    // realloc landed on a new base address, which re-pointed every dynamic tensor, forced a full
+    // command re-encode and left every DSP-side activation buffer cold (~5-7 ms per prefill
+    // measured on v81 Qwen3-0.6B pp512). The pool is sized max(prefill, decode) and is reused by
+    // both phases; it is released with the runtime. Keeping it trades that bounded residency for
+    // stable device addresses across prefill/decode switches.
 }
 
 bool HexagonRuntime::onCheckInfo(Backend::Info& info) const {

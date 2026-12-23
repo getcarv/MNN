@@ -71,8 +71,13 @@ static inline dma_desc_1d_t* attn_prepare_weight_dma_descs(dma_desc_1d_t* curren
   return current_descs;
 }
 
-static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, int valid_xi, int pair_packs, int kp) {
-  int raw_row_stride = pair_packs * 64;
+// Transform `valid_xi` activation rows into HMX tile layout. `src_row_stride` is in __fp16 elements, so
+// the source can be either the DMA raw staging (stride pair_packs*64) or the activation buffer itself
+// (stride N_padded / head_dim) -- the latter lets a VTCM-resident activation skip the DMA and the raw
+// staging round trip entirely. Rows are read 128B at a time; `src_aligned` selects aligned loads, which
+// hold when both the base and the row stride are 128B multiples.
+static void attn_transform_activation_hmx_strided(__fp16 *dst, const __fp16 *src, int src_row_stride, int valid_xi,
+                                                  int pair_packs, int kp, int src_aligned) {
   for (int pair_idx = 0; pair_idx < pair_packs; ++pair_idx) {
     uint8_t* dst_addr_k0 = (uint8_t*)(dst + (pair_idx * 2 + 0) * 32 * 32);
     uint8_t* dst_addr_k1 = (uint8_t*)(dst + (pair_idx * 2 + 1) * 32 * 32);
@@ -81,10 +86,10 @@ static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, in
 
     int i = 0;
     for (; i <= valid_xi - 2; i += 2) {
-      const uint8_t* src_addr_0 = (const uint8_t*)(src_raw + (size_t)i * raw_row_stride + src_col_offset);
-      const uint8_t* src_addr_1 = (const uint8_t*)(src_raw + (size_t)(i + 1) * raw_row_stride + src_col_offset);
-      HVX_Vector v0 = vmem(src_addr_0);
-      HVX_Vector v1 = vmem(src_addr_1);
+      const uint8_t *src_addr_0  = (const uint8_t *) (src + (size_t) i * src_row_stride + src_col_offset);
+      const uint8_t *src_addr_1  = (const uint8_t *) (src + (size_t) (i + 1) * src_row_stride + src_col_offset);
+      HVX_Vector     v0          = src_aligned ? vmem(src_addr_0) : vmemu(src_addr_0);
+      HVX_Vector     v1          = src_aligned ? vmem(src_addr_1) : vmemu(src_addr_1);
       HVX_VectorPair vp = Q6_W_vdeal_VVR(v1, v0, 64);
       vmem(dst_addr_k0 + i * 64) = Q6_Vh_vshuff_Vh(Q6_V_lo_W(vp));
       if (has_k1) {
@@ -92,8 +97,8 @@ static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, in
       }
     }
     if (i < valid_xi) {
-      const uint8_t* src_addr_0 = (const uint8_t*)(src_raw + (size_t)i * raw_row_stride + src_col_offset);
-      HVX_Vector v0 = vmem(src_addr_0);
+      const uint8_t *src_addr_0  = (const uint8_t *) (src + (size_t) i * src_row_stride + src_col_offset);
+      HVX_Vector     v0          = src_aligned ? vmem(src_addr_0) : vmemu(src_addr_0);
       HVX_Vector v1 = Q6_V_vzero();
       HVX_VectorPair vp = Q6_W_vdeal_VVR(v1, v0, 64);
       vmem(dst_addr_k0 + i * 64) = Q6_Vh_vshuff_Vh(Q6_V_lo_W(vp));
@@ -103,6 +108,11 @@ static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, in
       i += 2;
     }
   }
+}
+
+static void attn_transform_activation_hmx(__fp16 *dst, const __fp16 *src_raw, int valid_xi, int pair_packs, int kp) {
+  // The raw staging is 128B-aligned by construction and its row stride is pair_packs*64 __fp16.
+  attn_transform_activation_hmx_strided(dst, src_raw, pair_packs * 64, valid_xi, pair_packs, kp, 1);
 }
 
 static inline void attn_store_output_packed_fp16(uint8_t* c, __fp16* vtcm_output, int oy_start, int oy_end, int ox, int M,
@@ -229,6 +239,57 @@ static inline void attn_store_output_linear_fp32(uint8_t* c, __fp16* vtcm_output
       HVX_VectorPair vLoad_sf = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(vLoad));
       HVX_Vector vRow0 = Q6_V_lo_W(vLoad_sf);
       vmemu(row0_ptr) = vRow0;
+    }
+  }
+}
+
+// fp16 store of the QK scores (ATTN_SCORES_FP16). Writes scores as fp16 instead of expanding fp16->fp32
+// (halves the store bytes + the softmax read traffic). To keep stores as full aligned-friendly 128-byte
+// vmemu (like the fp32 store), it batches TWO oy tiles (64 columns) per row into one 128-byte fp16 vmemu,
+// rebuilding each row's 64 cols from the two tiles' lo/hi halves via vmux+vror. An odd trailing oy falls
+// back to 32-fp16 partial stores. No extra precision loss: HMX already consumed fp16.
+static inline void sync_attention_store_fp16_tail(__fp16 *dst, HVX_Vector value, int elems);
+
+static inline void attn_store_output_linear_fp16(uint8_t *c, __fp16 *vtcm_output, int oy_start, int oy_end, int ox,
+                                                 int N, int valid_xi, int output_stride, int output_row_offset) {
+  int            c_stride = output_stride > 0 ? output_stride : N;
+  __fp16        *cf       = (__fp16 *) c;
+  const int      row_base = output_row_offset + ox * 32;
+  int            xi_limit = valid_xi & ~1;
+  HVX_VectorPred q_lo64   = Q6_Q_vsetq_R(64);
+  int            oy       = oy_start;
+  for (; oy <= oy_end - 2; oy += 2) {
+    HVX_Vector *src_ptr0 = (HVX_Vector *) (vtcm_output + (oy - oy_start) * 1024);
+    HVX_Vector *src_ptr1 = (HVX_Vector *) (vtcm_output + (oy + 1 - oy_start) * 1024);
+    int         col      = oy * 32;
+    int         xi       = 0;
+    for (; xi < xi_limit; xi += 2) {
+      HVX_Vector d0                                             = Q6_Vh_vdeal_Vh(*src_ptr0++);
+      HVX_Vector d1                                             = Q6_Vh_vdeal_Vh(*src_ptr1++);
+      HVX_Vector row0                                           = Q6_V_vmux_QVV(q_lo64, d0, Q6_V_vror_VR(d1, 64));
+      HVX_Vector row1                                           = Q6_V_vmux_QVV(q_lo64, Q6_V_vror_VR(d0, 64), d1);
+      vmemu(cf + (size_t) (row_base + xi) * c_stride + col)     = row0;
+      vmemu(cf + (size_t) (row_base + xi + 1) * c_stride + col) = row1;
+    }
+    if (xi < valid_xi) {
+      HVX_Vector d0                                         = Q6_Vh_vdeal_Vh(*src_ptr0++);
+      HVX_Vector d1                                         = Q6_Vh_vdeal_Vh(*src_ptr1++);
+      HVX_Vector row0                                       = Q6_V_vmux_QVV(q_lo64, d0, Q6_V_vror_VR(d1, 64));
+      vmemu(cf + (size_t) (row_base + xi) * c_stride + col) = row0;
+    }
+  }
+  if (oy < oy_end) {
+    HVX_Vector *src_ptr = (HVX_Vector *) (vtcm_output + (oy - oy_start) * 1024);
+    int         col     = oy * 32;
+    int         xi      = 0;
+    for (; xi < xi_limit; xi += 2) {
+      HVX_Vector d = Q6_Vh_vdeal_Vh(*src_ptr++);
+      sync_attention_store_fp16_tail(cf + (size_t) (row_base + xi) * c_stride + col, d, 32);
+      sync_attention_store_fp16_tail(cf + (size_t) (row_base + xi + 1) * c_stride + col, Q6_V_vror_VR(d, 64), 32);
+    }
+    if (xi < valid_xi) {
+      HVX_Vector d = Q6_Vh_vdeal_Vh(*src_ptr++);
+      sync_attention_store_fp16_tail(cf + (size_t) (row_base + xi) * c_stride + col, d, 32);
     }
   }
 }

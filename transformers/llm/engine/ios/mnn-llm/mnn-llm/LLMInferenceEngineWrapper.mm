@@ -4,6 +4,7 @@
 //
 //  Created by wangzhaode on 2023/12/14.
 //
+#include <chrono>
 #include <functional>
 #include <fstream>
 #include <iomanip>
@@ -12,12 +13,41 @@
 #include <vector>
 #import "LLMInferenceEngineWrapper.h"
 #import <UIKit/UIApplication.h>
+#import <mach/mach.h>
 #include <MNN/llm/llm.hpp>
 using namespace MNN::Transformer;
+
+// phys_footprint is the metric jetsam kills on; log it on a timer so a SIGKILL
+// mid-benchmark still leaves a memory trajectory in the console log.
+static dispatch_source_t StartFootprintLogger(const char* label) {
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 2ull * NSEC_PER_SEC, 0);
+    dispatch_source_set_event_handler(timer, ^{
+        task_vm_info_data_t vmInfo;
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count) == KERN_SUCCESS) {
+            NSLog(@"[MNN_MEM] %s footprint=%lluMB internal=%lluMB compressed=%lluMB", label,
+                  vmInfo.phys_footprint >> 20, vmInfo.internal >> 20, vmInfo.compressed >> 20);
+        }
+    });
+    dispatch_resume(timer);
+    return timer;
+}
 
 const char* GetMainBundleDirectory() {
     NSString *bundleDirectory = [[NSBundle mainBundle] bundlePath];
     return [bundleDirectory UTF8String];
+}
+
+// Console capture (devicectl --console) drops NSLog lines under fast output,
+// so answers are also written to files the host pulls via devicectl copy.
+static NSString* GetCleanAnswerDir() {
+    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                     stringByAppendingPathComponent:@"bench_answers"];
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
 }
 
 // mmap cache dir must be wiped per load: stale caches from a previously bundled
@@ -27,6 +57,39 @@ static std::string GetCleanTmpDirectory() {
     [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return std::string([dir UTF8String]);
+}
+
+// Vision prompts reference bundled images as <img>name</img>; resolve relative
+// paths against the app bundle so Omni::visionProcess can imread them on device.
+static std::string ResolveImagePaths(const std::string& text) {
+    const std::string open_tag = "<img>", close_tag = "</img>";
+    if (text.find(open_tag) == std::string::npos) {
+        return text;
+    }
+    std::string model_dir = GetMainBundleDirectory();
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        size_t start = text.find(open_tag, pos);
+        if (start == std::string::npos) {
+            out.append(text, pos, std::string::npos);
+            break;
+        }
+        size_t path_begin = start + open_tag.size();
+        size_t end = text.find(close_tag, path_begin);
+        if (end == std::string::npos) {
+            out.append(text, pos, std::string::npos);
+            break;
+        }
+        out.append(text, pos, start - pos);
+        std::string path = text.substr(path_begin, end - path_begin);
+        if (!path.empty() && path[0] != '/') {
+            path = model_dir + "/" + path;
+        }
+        out += open_tag + path + close_tag;
+        pos = end + close_tag.size();
+    }
+    return out;
 }
 
 static void WaitForAppActive() {
@@ -65,6 +128,7 @@ static void WaitForAppActive() {
 
 - (BOOL)loadModel {
     if (!llm) {
+        WaitForAppActive();
         std::string model_dir = GetMainBundleDirectory();
         std::string config_path = model_dir + "/config.json";
         if (![[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithUTF8String:config_path.c_str()]]) {
@@ -114,6 +178,8 @@ private:
         [self runFileBench:std::string([input UTF8String]) output:os];
     } else if ([input hasPrefix:@"bench "]) {
         [self runFixedBench:std::string([input UTF8String]) output:os];
+    } else if ([input hasPrefix:@"needlebench "]) {
+        [self runNeedleBench:std::string([input UTF8String]) output:os];
     } else if (std::string([input UTF8String]) == "benchmark") {
         // do benchmark
         std::string model_dir = GetMainBundleDirectory();
@@ -205,23 +271,28 @@ private:
     NSLog(@"[MNN_BENCH_DONE]");
 }
 
-// Answers can exceed the os_log per-message limit; escape newlines and emit
-// in UTF-8-safe chunks so the host script can reassemble the full text.
+// Answers can exceed the os_log per-message limit, and devicectl --console
+// re-encodes non-ASCII NSLog bytes (UTF-8 -> MacRoman), corrupting the text on
+// the host. Emit pure-ASCII base64 chunks instead; the host script decodes them.
 static void LogAnswerChunks(const std::string& answer) {
-    std::string s;
-    s.reserve(answer.size());
-    for (char c : answer) {
-        if (c == '\n') s += "\\n";
-        else if (c != '\r') s += c;
+    static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string b64;
+    b64.reserve((answer.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < answer.size(); i += 3) {
+        uint32_t v = (unsigned char)answer[i] << 16;
+        int rem = (int)std::min((size_t)3, answer.size() - i);
+        if (rem > 1) v |= (unsigned char)answer[i + 1] << 8;
+        if (rem > 2) v |= (unsigned char)answer[i + 2];
+        b64 += kB64[(v >> 18) & 63];
+        b64 += kB64[(v >> 12) & 63];
+        b64 += rem > 1 ? kB64[(v >> 6) & 63] : '=';
+        b64 += rem > 2 ? kB64[v & 63] : '=';
     }
     const size_t kChunk = 700;
-    size_t pos = 0;
-    while (pos < s.size()) {
-        size_t len = std::min(kChunk, s.size() - pos);
-        while (pos + len < s.size() && (s[pos + len] & 0xC0) == 0x80) len--;
-        NSLog(@"[MNN_FILE_ANSWER] %s", s.substr(pos, len).c_str());
-        pos += len;
+    for (size_t pos = 0; pos < b64.size(); pos += kChunk) {
+        NSLog(@"[MNN_FILE_ANSWER_B64] %s", b64.substr(pos, kChunk).c_str());
     }
+    NSLog(@"[MNN_FILE_ANSWER_B64_END]");
 }
 
 // cmd: "benchfiles <cpu|metal> [threads] [max_new_tokens] [file_index]"
@@ -272,7 +343,33 @@ static void LogAnswerChunks(const std::string& answer) {
         NSLog(@"[MNN_BENCH_ERROR] createLLM failed");
         return;
     }
-    llm->set_config("{\"tmp_path\":\"" + GetCleanTmpDirectory() + "\", \"use_mmap\":true}");
+    llm->set_config("{\"tmp_path\":\"" + GetCleanTmpDirectory() + "\", \"use_mmap\":" +
+                    (cmd.find("nommap") != std::string::npos ? "false" : "true") + "}");
+    // fp16 KV costs ~115KB/token for this 28-layer 8-kv-head model, so an 8K
+    // prompt needs ~1GB of KV alone and the bench gets jetsam-killed on 6GB
+    // devices. attention_mode=10 stores KV as int8 (halving it) while keeping
+    // the flash-attention flag. ~20KB of prompt text is roughly 5K tokens;
+    // below that fp16 KV fits comfortably and keeps full fidelity.
+    size_t maxPromptBytes = 0;
+    for (const auto& f : files) {
+        std::ifstream fs(model_dir + "/" + f, std::ios::ate);
+        if (fs) {
+            maxPromptBytes = std::max(maxPromptBytes, (size_t)fs.tellg());
+        }
+    }
+    if (maxPromptBytes > 20 * 1024) {
+        llm->set_config("{\"attention_mode\":10}");
+        // Measured on iPhone 13 Pro: jetsam kills at ~2.0GB phys_footprint and
+        // the post-prefill baseline at 8K tokens + int8 KV is ~1.3GB, so
+        // uncapped decode still dies (or stalls in the page compressor) once
+        // KV grows past ~700MB. Cap decode at 4096 tokens (~+230MB int8 KV)
+        // so the run survives to report instead of being SIGKILLed.
+        if (max_new > 4096) {
+            max_new = 4096;
+        }
+        NSLog(@"[MNN_BENCH] large prompt (%zu bytes), attention_mode=10 (int8 KV), max_new clamped to %d",
+              maxPromptBytes, max_new);
+    }
     llm->set_config("{\"backend_type\":\"" + backend + "\"}");
     llm->set_config("{\"thread_num\":" + std::to_string(threads) + "}");
     llm->set_config("{\"reuse_kv\":false}");
@@ -283,6 +380,7 @@ static void LogAnswerChunks(const std::string& answer) {
     auto context = llm->getContext();
     NSLog(@"[MNN_BENCH] filebench backend=%s threads=%d max_new=%d files=%zu",
           backend.c_str(), threads, max_new, files.size());
+    NSString *answerDir = GetCleanAnswerDir();
     for (size_t i = 0; i < files.size(); ++i) {
         std::ifstream fs(model_dir + "/" + files[i]);
         std::string content((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
@@ -293,7 +391,12 @@ static void LogAnswerChunks(const std::string& answer) {
         NSLog(@"[MNN_FILE_BEGIN] file=%s bytes=%zu", files[i].c_str(), content.size());
         os << "[" << (i + 1) << "/" << files.size() << "] " << files[i] << " ...\n";
         std::ostringstream answer;
-        llm->response(content, &answer, "");
+        dispatch_source_t memTimer = StartFootprintLogger(files[i].c_str());
+        llm->response(ResolveImagePaths(content), &answer, "");
+        dispatch_source_cancel(memTimer);
+        [[NSData dataWithBytes:answer.str().c_str() length:answer.str().size()]
+            writeToFile:[answerDir stringByAppendingPathComponent:
+                         [NSString stringWithUTF8String:files[i].c_str()]] atomically:YES];
         double prefill_s = context->prefill_us / 1e6;
         double decode_s = context->decode_us / 1e6;
         double pf_speed = prefill_s > 0 ? context->prompt_len / prefill_s : 0;
@@ -304,6 +407,132 @@ static void LogAnswerChunks(const std::string& answer) {
         NSLog(@"[MNN_FILE_END] file=%s", files[i].c_str());
         os << "  prefill " << std::fixed << std::setprecision(2) << pf_speed
            << " tok/s, decode " << dc_speed << " tok/s\n";
+    }
+    os << "<eop>";
+    NSLog(@"[MNN_BENCH_DONE]");
+}
+
+// cmd: "needlebench <cpu|metal> <max_input_tokens> <max_new_tokens> [attention_mode] [threads]"
+// Each case file holds one full user message (document + question). The LLM compresses it
+// to max_input_tokens before prefill, mirroring the host needlebench auto-compress path.
+- (void)runNeedleBench:(const std::string&)cmd output:(std::ostream&)os {
+    std::istringstream iss(cmd);
+    std::string tag, backend;
+    int max_input = 64000, max_new = 64, attn_mode = -1, threads = 4, chunk = 0, kv_mmap = 0;
+    iss >> tag >> backend;
+    int v;
+    if (iss >> v) max_input = v;
+    if (iss >> v) max_new = v;
+    if (iss >> v) attn_mode = v;
+    if (iss >> v) threads = v;
+    if (iss >> v) chunk = v;
+    if (iss >> v) kv_mmap = v;
+    if ((backend != "cpu" && backend != "metal") || max_input <= 0 || max_new <= 0) {
+        os << "usage: needlebench <cpu|metal> <max_input_tokens> <max_new_tokens> [attention_mode] [threads] [chunk] [kv_mmap]\n";
+        os << "<eop>";
+        NSLog(@"[MNN_BENCH_ERROR] invalid needlebench command: %s", cmd.c_str());
+        return;
+    }
+    std::vector<std::string> casePaths;
+    NSString *docRoot = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                         stringByAppendingPathComponent:@"needlebench"];
+    NSArray *docs = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:docRoot error:nil]
+                     sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *f in docs) {
+        if ([f hasSuffix:@".txt"]) {
+            casePaths.push_back(std::string([docRoot UTF8String]) + "/" + std::string([f UTF8String]));
+        }
+    }
+    if (casePaths.empty()) {
+        NSString *bundleDir = [NSString stringWithUTF8String:GetMainBundleDirectory()];
+        NSArray *all = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:bundleDir error:nil]
+                        sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *f in all) {
+            if ([f hasPrefix:@"needlecase_"] && [f hasSuffix:@".txt"]) {
+                casePaths.push_back(std::string([bundleDir UTF8String]) + "/" + std::string([f UTF8String]));
+            }
+        }
+    }
+    if (casePaths.empty()) {
+        os << "no needlebench case files found\n<eop>";
+        NSLog(@"[MNN_BENCH_ERROR] no needlebench case files");
+        return;
+    }
+    WaitForAppActive();
+    llm.reset();
+    std::string model_dir = GetMainBundleDirectory();
+    llm.reset(Llm::createLLM(model_dir + "/config.json"));
+    if (!llm) {
+        os << "createLLM failed\n<eop>";
+        NSLog(@"[MNN_BENCH_ERROR] createLLM failed");
+        return;
+    }
+    llm->set_config("{\"tmp_path\":\"" + GetCleanTmpDirectory() + "\", \"use_mmap\":true}");
+    llm->set_config("{\"backend_type\":\"" + backend + "\"}");
+    llm->set_config("{\"thread_num\":" + std::to_string(threads) + "}");
+    llm->set_config("{\"reuse_kv\":false}");
+    llm->set_config("{\"prompt_cache\":false}");
+    llm->set_config("{\"async\":false}");
+    llm->set_config("{\"sampler_type\":\"greedy\"}");
+    llm->set_config("{\"max_new_tokens\":" + std::to_string(max_new) + "}");
+    llm->set_config("{\"token_compress\":" + std::to_string(max_input) + "}");
+    llm->set_config("{\"jinja\":{\"context\":{\"enable_thinking\":false}}}");
+    if (attn_mode >= 0) {
+        llm->set_config("{\"attention_mode\":" + std::to_string(attn_mode) + "}");
+    }
+    if (chunk > 0) {
+        llm->set_config("{\"chunk\":" + std::to_string(chunk) + "}");
+    }
+    if (kv_mmap) {
+        llm->set_config("{\"kvcache_mmap\":true}");
+    }
+    llm->load();
+    auto context = llm->getContext();
+    NSString *resultDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                           stringByAppendingPathComponent:@"needlebench_results"];
+    [[NSFileManager defaultManager] removeItemAtPath:resultDir error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:resultDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSLog(@"[MNN_NB] needlebench backend=%s cases=%zu max_input=%d max_new=%d attn_mode=%d threads=%d chunk=%d kv_mmap=%d",
+          backend.c_str(), casePaths.size(), max_input, max_new, attn_mode, threads, chunk, kv_mmap);
+    for (size_t i = 0; i < casePaths.size(); ++i) {
+        std::ifstream fs(casePaths[i]);
+        std::string content((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+        while (!content.empty() && (content.back() == '\n' || content.back() == '\r' || content.back() == ' ')) {
+            content.pop_back();
+        }
+        if (content.empty()) {
+            continue;
+        }
+        std::string name = casePaths[i].substr(casePaths[i].find_last_of('/') + 1);
+        auto start = std::chrono::steady_clock::now();
+        auto tokens = llm->tokenizer_encode(llm->apply_chat_template(ChatMessages{{"user", content}}));
+        double compress_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::ostringstream answer;
+        dispatch_source_t memTimer = StartFootprintLogger(name.c_str());
+        llm->response(tokens, &answer, nullptr, max_new);
+        dispatch_source_cancel(memTimer);
+        double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        double prefill_s = context->prefill_us / 1e6;
+        double decode_s = context->decode_us / 1e6;
+        NSLog(@"[MNN_NB] case=%s input_tokens=%zu compress_s=%.2f prefill_s=%.2f decode_s=%.2f gen=%d total_s=%.2f status=%d",
+              name.c_str(), tokens.size(), compress_s, prefill_s, decode_s, context->gen_seq_len, total_s,
+              (int)context->status);
+        LogAnswerChunks(answer.str());
+        std::ostringstream record;
+        record << "case=" << name << "\n"
+               << "backend=" << backend << "\n"
+               << "max_input_tokens=" << max_input << "\n"
+               << "input_tokens=" << tokens.size() << "\n"
+               << "compress_s=" << compress_s << "\n"
+               << "prefill_s=" << prefill_s << "\n"
+               << "decode_s=" << decode_s << "\n"
+               << "gen_tokens=" << context->gen_seq_len << "\n"
+               << "total_s=" << total_s << "\n"
+               << "status=" << (int)context->status << "\n"
+               << "--- answer ---\n" << answer.str() << "\n";
+        [[NSData dataWithBytes:record.str().c_str() length:record.str().size()]
+            writeToFile:[resultDir stringByAppendingPathComponent:[NSString stringWithUTF8String:name.c_str()]]
+                 atomically:YES];
     }
     os << "<eop>";
     NSLog(@"[MNN_BENCH_DONE]");

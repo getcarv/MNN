@@ -1,9 +1,10 @@
 import torch
 from .transformers import Decoder
 from .spinner import spinner_run
-from .torch_utils import onnx_export
+from .torch_utils import onnx_export, EncoderExport, embedding_scale
 
 class Audio(torch.nn.Module):
+    processor_family = "qwen2_audio"
     def __init__(self, audio, base):
         super().__init__()
         self.model_type = base.config.model_type
@@ -12,6 +13,7 @@ class Audio(torch.nn.Module):
         self.tokenizer = base.tokenizer
         self.config = base.config.origin_config
         self.hidden_size = base.config.hidden_size
+        self.embedding_scale = embedding_scale(base)
         self.llm_config = { 'is_audio': True }
         self.rope_ratio = 1.0
         self.quant_bit = 16
@@ -19,12 +21,31 @@ class Audio(torch.nn.Module):
         self.load()
 
     def get_config(self):
+        audio_type = self.llm_config.get('audio_type', 'whisper')
+        window = getattr(self, 'n_window', 0)
+        feature_type = audio_type if audio_type in ('conformer', 'usm') else 'whisper'
+        processor = {
+            'version': 2,
+            'family': self.processor_family,
+            'sample_rate': getattr(self, 'sampling_rate', 16000),
+            'mel_bins': getattr(self, 'feature_size', 128),
+            'n_fft': getattr(self, 'n_fft', 400 if feature_type == 'whisper' else 512),
+            'hop_length': getattr(self, 'hop_length', 160),
+            'window_length': 320 if feature_type == 'usm' else 400,
+            'input_layout': 'ct' if audio_type == 'qwen3_asr' else ('btc' if audio_type == 'usm' else 'bct'),
+            'window': window,
+            'mask_stride': 2,
+            'max_frames': 3000 if audio_type == 'whisper' and not window else 0,
+            'output_layout': 'tbc',
+        }
+        self.llm_config['audio_processor'] = processor
         return self.llm_config
 
     @staticmethod
     def get_audio(model_type):
         audio_models = {
             'qwen2_audio_encoder': Qwen2Audio,
+            'qwen3_asr_audio_encoder': Qwen3ASRAudio,
             'qwen2_5_omni_audio_encoder': Qwen2_5OmniAudio,
             'funaudiochat_audio_encoder': FunAudioChatAudio,
             'lfm2_audio': Lfm2Audio,
@@ -163,12 +184,157 @@ class Qwen2Audio(Audio):
 
         model = self.float()
         onnx_model = f'{onnx_path}/audio.onnx'
-        onnx_export(model, (input_features),
+        onnx_export(EncoderExport(model, self.embedding_scale), (input_features),
                     onnx_model,
                     input_names=['input_features'],
                     output_names=['audio_embeds'],
                     dynamic_axes={"input_features": {
                         2: "size"
+                    }})
+        return onnx_model
+
+class Qwen3ASRAudioExportModel(torch.nn.Module):
+    def __init__(self, audio_tower):
+        super().__init__()
+        self.audio_tower = audio_tower
+        self.audio_tower.config._attn_implementation = 'eager'
+        for layer in self.audio_tower.layers:
+            layer.self_attn.config._attn_implementation = 'eager'
+        self.chunk_size = audio_tower.n_window * 2
+        self.chunk_output_size = (((self.chunk_size - 1) // 2 + 1 - 1) // 2 + 1 - 1) // 2 + 1
+        self.feature_size = audio_tower.config.num_mel_bins
+
+    def _get_feat_extract_output_lengths(self, input_lengths):
+        input_lengths_leave = input_lengths % self.chunk_size
+        feat_lengths = (input_lengths_leave - 1) // 2 + 1
+        output_lengths = ((feat_lengths - 1) // 2 + 1 - 1) // 2 + 1
+        output_lengths = output_lengths + (input_lengths // self.chunk_size) * self.chunk_output_size
+        return output_lengths
+
+    def forward(self, input_features):
+        chunk_size = self.chunk_size
+        seq_len = input_features.shape[-1]
+        chunk_num = (seq_len + chunk_size - 1) // chunk_size
+        pad_len = chunk_num * chunk_size - seq_len
+
+        padded_feature = torch.nn.functional.pad(input_features, (0, pad_len))
+        padded_feature = padded_feature.transpose(0, 1)
+        padded_feature = padded_feature.reshape(chunk_num, chunk_size, self.feature_size)
+        padded_feature = padded_feature.permute(0, 2, 1).unsqueeze(1)
+
+        padded_embed = torch.nn.functional.gelu(self.audio_tower.conv2d1(padded_feature))
+        padded_embed = torch.nn.functional.gelu(self.audio_tower.conv2d2(padded_embed))
+        padded_embed = torch.nn.functional.gelu(self.audio_tower.conv2d3(padded_embed))
+        bsz, channels, freq, time = padded_embed.size()
+        padded_embed = padded_embed.permute(0, 3, 1, 2).contiguous().view(bsz, time, channels * freq)
+        padded_embed = self.audio_tower.conv_out(padded_embed)
+
+        positional_embedding = self.audio_tower.positional_embedding.positional_embedding[:time, :]
+        positional_embedding = positional_embedding.unsqueeze(0).to(padded_embed.dtype)
+        padded_embed = padded_embed + positional_embedding
+
+        chunk_offsets = torch.arange(chunk_num, device=input_features.device, dtype=torch.long) * chunk_size
+        chunk_lengths = torch.clamp(seq_len - chunk_offsets, min=0, max=chunk_size)
+        aftercnn_lens = self._get_feat_extract_output_lengths(chunk_lengths)
+        padded_mask_after_cnn = torch.arange(time, device=input_features.device).unsqueeze(0) < aftercnn_lens.unsqueeze(1)
+        hidden_states = padded_embed[padded_mask_after_cnn]
+        cu_seqlens = torch.nn.functional.pad(aftercnn_lens.cumsum(0).to(torch.int32), (1, 0), value=0)
+
+        for encoder_layer in self.audio_tower.layers:
+            hidden_states = encoder_layer(hidden_states, cu_seqlens)[0]
+
+        hidden_states = self.audio_tower.ln_post(hidden_states)
+        hidden_states = self.audio_tower.proj1(hidden_states)
+        hidden_states = self.audio_tower.act(hidden_states)
+        hidden_states = self.audio_tower.proj2(hidden_states)
+        return hidden_states.unsqueeze(0)
+
+class Qwen3ASRAudio(Audio):
+    processor_family = "qwen3_asr"
+    def __init__(self, audio, base):
+        super().__init__(audio, base)
+        self.audio_embeds = None
+        self.sampling_rate = 16000
+        self.feature_size = self.audio.config.num_mel_bins
+
+    def load(self):
+        from transformers import WhisperFeatureExtractor
+
+        self.audio_tower = self.audio.float().eval()
+        self.feature_extractor = WhisperFeatureExtractor.from_pretrained(self.tokenizer.tokenizer_path)
+        if hasattr(self.config, 'thinker_config'):
+            self.config = self.config.thinker_config
+        self.audio_start_id = self.config.audio_start_token_id
+        self.audio_end_id = self.config.audio_end_token_id
+        self.audio_pad_id = self.config.audio_token_id
+        self.llm_config['is_audio'] = True
+        self.llm_config['audio_type'] = 'qwen3_asr'
+        self.llm_config['audio_start'] = self.audio_start_id
+        self.llm_config['audio_end'] = self.audio_end_id
+        self.llm_config['audio_pad'] = self.audio_pad_id
+        self.llm_config['asr_language'] = 'Chinese'
+        self.export_model = Qwen3ASRAudioExportModel(self.audio_tower)
+
+    def forward(self, input_features):
+        feature_lens = torch.tensor([input_features.shape[-1]], dtype=torch.long, device=input_features.device)
+        hidden_states = self.audio_tower(input_features, feature_lens=feature_lens).last_hidden_state
+        return hidden_states.unsqueeze(0)
+
+    def audio_process(self, audio_obj):
+        input_features = self.feature_extractor(
+            audio_obj,
+            sampling_rate=self.sampling_rate,
+            # Match Qwen3ASRProcessor instead of padding/truncating to 30 seconds.
+            padding=True,
+            truncation=False,
+            return_attention_mask=True,
+            return_tensors='pt'
+        )['input_features'][0].to(dtype=torch.float32)
+        with torch.no_grad():
+            audio_embeds = self.forward(input_features)
+        self.audio_embeds = audio_embeds.permute(1, 0, 2)
+        return self.audio_embeds.shape[0]
+
+    def str_to_ids(self, prompt):
+        if '<audio>' not in prompt:
+            return self.tokenizer(prompt, return_tensors="pt")['input_ids']
+
+        import re
+        import librosa
+
+        pattern = r'(<audio>.*?</audio>)'
+        parts = re.split(pattern, prompt)
+        all_ids = []
+        for part in parts:
+            if re.match(pattern, part):
+                audio_path = re.search(r'<audio>(.*?)</audio>', part).group(1)
+                audio_obj = librosa.load(audio_path, sr=self.sampling_rate)[0]
+                num_tokens = self.audio_process(audio_obj)
+                all_ids.append(self.audio_start_id)
+                all_ids.extend([self.audio_pad_id] * num_tokens)
+                all_ids.append(self.audio_end_id)
+            elif part:
+                all_ids.extend(self.tokenizer.encode(part, add_special_tokens=False))
+        return torch.tensor([all_ids], dtype=torch.long)
+
+    def embed(self, input_ids, images = None, videos = None):
+        input_embeds = self.embed_(input_ids)
+        if self.audio_embeds is not None:
+            audio_mask = (input_ids == self.audio_pad_id).squeeze()
+            input_embeds[audio_mask] = self.audio_embeds.to(input_embeds.dtype)
+        return input_embeds
+
+    @spinner_run(f'export audio to ')
+    def export(self, onnx_path):
+        input_features = torch.randn((self.feature_size, 3000))
+        model = self.export_model.float().eval()
+        onnx_model = f'{onnx_path}/audio.onnx'
+        onnx_export(EncoderExport(model, self.embedding_scale), (input_features,),
+                    onnx_model,
+                    input_names=['input_features'],
+                    output_names=['audio_embeds'],
+                    dynamic_axes={"input_features": {
+                        1: "size"
                     }})
         return onnx_model
 
@@ -186,6 +352,7 @@ class AudioMlp(torch.nn.Module):
         return hidden_states
 
 class Qwen2_5OmniAudio(Qwen2Audio):
+    processor_family = "qwen2_5_omni"
     def __init__(self, audio, base):
         super().__init__(audio, base)
         self.quant_bit = 4
@@ -264,7 +431,7 @@ class Qwen2_5OmniAudio(Qwen2Audio):
         attention_mask = torch.randn([1, seq_len, seq_len])
         model = self.float()
         onnx_model = f'{onnx_path}/audio.onnx'
-        onnx_export(model, (input_features, attention_mask),
+        onnx_export(EncoderExport(model, self.embedding_scale), (input_features, attention_mask),
                     onnx_model,
                     input_names=['input_features', 'attention_mask'],
                     output_names=['audio_embeds'],
@@ -276,6 +443,7 @@ class Qwen2_5OmniAudio(Qwen2Audio):
         return onnx_model
 
 class FunAudioChatAudio(Qwen2_5OmniAudio):
+    processor_family = "funaudiochat"
     def __init__(self, audio, base):
         super().__init__(audio, base)
         self.audio_pad_id = 151669
@@ -311,6 +479,8 @@ class Lfm2Audio(Audio):
 
     Supports audio understanding: audio → conformer → adapter → inject into LFM → text.
     """
+
+    processor_family = "lfm2_audio"
 
     def __init__(self, audio, base):
         # Store adapter and constants before super().__init__() using __dict__
@@ -425,7 +595,7 @@ class Lfm2Audio(Audio):
 
         input_features = torch.randn((1, 128, 1000))
         onnx_model = f'{onnx_path}/audio.onnx'
-        onnx_export(model, (input_features,),
+        onnx_export(EncoderExport(model, self.embedding_scale), (input_features,),
                     onnx_model,
                     input_names=['input_features'],
                     output_names=['audio_embeds'],
@@ -637,6 +807,7 @@ class Gemma4AudioExportModel(torch.nn.Module):
 
 
 class Gemma4Audio(Audio):
+    processor_family = "gemma4"
     def __init__(self, audio, base):
         object.__setattr__(self, 'embed_audio_ref', base.embed_audio)
         super().__init__(audio, base)
@@ -743,7 +914,7 @@ class Gemma4Audio(Audio):
         input_features = torch.randn((1, 600, self.feature_size))
         model = self.export_model.float().eval()
         onnx_model = f'{onnx_path}/audio.onnx'
-        onnx_export(model, (input_features,),
+        onnx_export(EncoderExport(model, self.embedding_scale), (input_features,),
                     onnx_model,
                     input_names=['input_features'],
                     output_names=['audio_embeds'],

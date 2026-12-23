@@ -7,6 +7,7 @@ import subprocess
 import json
 import shutil
 import time
+import glob
 
 def makeIO(args, model_name, inputjson, external_file = None):
     exe = os.path.join(os.getcwd(), args.mnn_path, "generateIO")
@@ -15,7 +16,7 @@ def makeIO(args, model_name, inputjson, external_file = None):
     inputjson = os.path.join(os.getcwd(), inputjson)
     output = os.path.join(cache, 'testdir')
     os.makedirs(output, exist_ok=True)
-    process = subprocess.Popen(exe + " " + model + " " + inputjson + " " + output + " " + external_file, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd = cache, text=True, shell=True)
+    process = subprocess.Popen([exe, model, inputjson, output, external_file], bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd = cache, text=True)
     for line in process.stdout:
         print(line, end='')
     process.wait()
@@ -185,8 +186,9 @@ def convert_fastvlm(args, image_sizes):
     cache = os.path.join(os.getcwd(), args.cache_path)
     output = os.path.join(cache, 'qnn')
     os.makedirs(output, exist_ok=True)
-    result = " ".join([f"1x3x{w}x{h}" for w, h in image_sizes])
-    print(os.popen(exe + " " + qnn_sdk + " " + str(args.soc_id) + " " + str(args.dsp_arch).lstrip('v') + " " + model + " " + output + " " + str(len(image_sizes)) + " " + result).read())
+    cmd = [exe, qnn_sdk, str(args.soc_id), str(args.dsp_arch).lstrip('v'), model, output, str(len(image_sizes))]
+    cmd += [f"1x3x{w}x{h}" for w, h in image_sizes]
+    print(subprocess.run(cmd, stdout=subprocess.PIPE, text=True).stdout)
 
     for item in os.listdir(output):
         s = os.path.join(output, item)
@@ -230,12 +232,24 @@ def seperate(args, model_name, ids):
         "KVCACHE_SIZE_LIMIT":args.max_history_token,
         "cache":"qnn"
     }
+    is_visual = args.model_name == "visual.mnn"
+    if not is_visual:
+        config["graph_name"] = "graphllm"
+        # Non-default attention scale (e.g. gemma4) must be baked into the NPU graph.
+        llm_config_path = os.path.join(args.model, "llm_config.json")
+        if os.path.exists(llm_config_path):
+            with open(llm_config_path) as f:
+                attn_scale = json.load(f).get("attn_scale", 0.0)
+            if attn_scale > 0:
+                config["attn_scale"] = attn_scale
+    else:
+        config["graph_name"] = "graphvisual"
     for i in ids:
         config['testdir'].append(os.path.join("testdir", '%d' %i))
     cache = os.path.join(os.getcwd(), args.cache_path)
     with open(os.path.join(cache, 'qnn.json'), 'w') as f:
         f.write(json.dumps(config, indent=4))
-    process = subprocess.Popen(exe + ' ' + model + ' qnn/' + model_name + ' qnn.json', bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd = cache, text=True, shell=True)
+    process = subprocess.Popen([exe, model, 'qnn/' + model_name, 'qnn.json'], bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd = cache, text=True)
     for line in process.stdout:
         print(line, end='')
 
@@ -245,18 +259,39 @@ def seperate(args, model_name, ids):
 def compile_qnn(args):
     exe = os.path.join(os.getcwd(), args.mnn_path, "..", "source", "backend", "qnn", "npu_convert.py")
     cache = os.path.join(os.getcwd(), args.cache_path)
-    process = subprocess.Popen("python3 " + exe + ' npu_postreat.json %d ' %args.soc_id + ' ' + args.dsp_arch + ' %d '  %args.vtcm_mb, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd = cache, text=True, shell=True)
+    process = subprocess.Popen(["python3", exe, 'npu_postreat.json', str(args.soc_id), args.dsp_arch, str(args.vtcm_mb)], bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd = cache, text=True)
     for line in process.stdout:
         print(line, end='')
     process.wait()
     return process.returncode
 
+def clean_stale_files(file_path):
+    for file in glob.glob(file_path):
+        if os.path.isfile(file):
+            os.remove(file)
+
 def output_qnn(args, model_name=None):
-    if os.path.exists(os.path.join(args.model, 'qnn')):
-        shutil.rmtree(os.path.join(args.model, 'qnn'))
-    shutil.move(os.path.join(args.cache_path, 'qnn'), os.path.join(args.model, 'qnn'))
+    if not args.reuse_config_qnn_json:
+        if os.path.exists(os.path.join(args.model, 'qnn')):
+            shutil.rmtree(os.path.join(args.model, 'qnn'))
+        shutil.move(os.path.join(args.cache_path, 'qnn'), os.path.join(args.model, 'qnn'))
+    else:
+        model_name = model_name or args.model_name
+        is_visual = model_name == "visual.mnn"
+        if is_visual:
+            clean_stale_files(os.path.join(args.model, "qnn/graphvisual*.bin"))
+        else:
+            clean_stale_files(os.path.join(args.model, "qnn/graphllm*.bin"))
+        if os.path.exists(os.path.join(args.model, "qnn", model_name)):
+            os.remove(os.path.join(args.model, "qnn", model_name))
+        shutil.copytree(os.path.join(args.cache_path, 'qnn'), os.path.join(args.model, 'qnn'), dirs_exist_ok=True)
+
     if args.need_config_json is True:
-        config_path = os.path.join(args.model, 'config.json')
+        config_path = {}
+        if args.reuse_config_qnn_json:
+          config_path = os.path.join(args.model, 'config_qnn.json')
+        else:
+          config_path = os.path.join(args.model, 'config.json')
         config_npu = {}
         if os.path.exists(config_path):
             with open(config_path, 'r', encoding='utf-8') as f:
@@ -417,6 +452,9 @@ def main():
                         )
     parser.add_argument('--need_config_json', type=bool, default=True,
                         help='wheather generate config json'
+                        )
+    parser.add_argument('--reuse_config_qnn_json', action="store_true",
+                        help='wheather to overwrite config_qnn.json for convert both llm/visual model to same qnn folder'
                         )
     args = parser.parse_args()
     convert(args)
