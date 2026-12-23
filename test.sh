@@ -114,7 +114,7 @@ LLM_MODEL_FILES=(
     llm.mnn.json
     llm.mnn.weight
     embeddings_bf16.bin
-    tokenizer.txt
+    tokenizer.mtok
 )
 
 MODE=""
